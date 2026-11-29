@@ -937,6 +937,218 @@ missing_tunnel_port_probe() (
 )
 check 'missing tunnel_port is derived from config and backfilled' missing_tunnel_port_probe
 
+# SOCKS: 协议清单可选中; 模板默认 password 认证/监听 127.0.0.1/UDP 开启。
+socks_protocol_probe() (
+    local entry="" found=""
+    for entry in "${PROTOCOLS[@]}"; do
+        case "$entry" in socks\|*) found="$entry" ;; esac
+    done
+    [ -n "$found" ] || return 1
+    eq "${found%%|*}" socks
+)
+check 'SOCKS is listed in protocol menu' socks_protocol_probe
+
+socks_template_probe() (
+    local inbound
+    R_LISTEN="127.0.0.1" R_PORT=10808 R_TAG="xd-socks-10808" \
+        R_USERNAME="xduser" R_PASSWORD="p@ss:word" R_UDP=true R_IP_BLOCK=',
+        "ip": "127.0.0.1"'
+    inbound=$(_render_template "$(_tpl_path socks)") || return 1
+    jq -e '.protocol == "socks"
+        and .listen == "127.0.0.1"
+        and .port == 10808
+        and .settings.auth == "password"
+        and .settings.users == [{"user":"xduser","pass":"p@ss:word"}]
+        and .settings.udp == true
+        and .settings.ip == "127.0.0.1"' <<< "$inbound" >/dev/null
+)
+check 'SOCKS template enables udp with loopback ip by default' socks_template_probe
+
+socks_template_udp_probe() (
+    local inbound
+    R_LISTEN="127.0.0.1" R_PORT=10809 R_TAG="xd-socks-10809" \
+        R_USERNAME="xduser" R_PASSWORD="secret" R_UDP=true R_IP_BLOCK=',
+        "ip": "203.0.113.10"'
+    inbound=$(_render_template "$(_tpl_path socks)") || return 1
+    jq -e '.settings.udp == true and .settings.ip == "203.0.113.10"' <<< "$inbound" >/dev/null
+)
+check 'SOCKS template keeps an explicit udp ip when supplied' socks_template_udp_probe
+
+# 默认监听 127.0.0.1 时 UDP 开启且回连地址固定 127.0.0.1, 不再询问。
+socks_udp_ip_probe() (
+    local dir="$TMP/socks-nodes"
+    NODES_DIR="$dir/nodes"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR"
+    _get_public_ip() { printf '198.51.100.20'; }
+    _input_port() { printf '20808'; }
+    _node_name_prompt() { name="SOCKS-20808"; }
+    _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-inbound.json"; printf '%s' "$3" > "$TMP/socks-meta.json"; }
+    printf '\n\n\n' | _add_socks >/dev/null 2>&1 || return 1
+    jq -e '.port == 20808 and .settings.udp == true and .settings.ip == "127.0.0.1"' "$TMP/socks-inbound.json" >/dev/null || return 1
+    jq -e '.udp == true and .udp_ip == "127.0.0.1" and .link_addr == "127.0.0.1"' "$TMP/socks-meta.json" >/dev/null
+)
+check 'SOCKS creation defaults UDP on for loopback' socks_udp_ip_probe
+
+socks_public_listen_disables_udp_probe() (
+    local dir="$TMP/socks-public-nodes"
+    NODES_DIR="$dir/nodes"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR"
+    jq -n '{tag:"socks-public",protocol:"socks",name:"socks-public",port:1080,
+        listen:"127.0.0.1",link_addr:"127.0.0.1",username:"u",password:"p",
+        udp:true,udp_ip:"127.0.0.1",share_link:"socks5://u:p@127.0.0.1:1080#socks-public"}' > "$NODES_DIR/socks-public.json"
+    _node_identity() { printf same; }
+    _config_jq() { printf '[{"tag":"socks-public","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"127.0.0.1"}}]'; }
+    _mutate_config() {
+        local filter="${!#}" args=("${@:1:$#-1}")
+        jq -n --argjson cfg '[{"tag":"socks-public","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"127.0.0.1"}}]' \
+            '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-public-config" || return 1
+    }
+    _rewrite_link_addr() { printf '%s' "$2"; }
+    _press_any_key() { :; }
+    _get_public_ip() { printf '203.0.113.5'; }
+    printf '203.0.113.5\n\n' | _update_listen socks-public >/dev/null 2>&1 || return 1
+    jq -e '.inbounds[0].listen == "203.0.113.5" and .inbounds[0].settings.udp == false
+        and (.inbounds[0].settings | has("ip") | not)' "$TMP/socks-public-config" >/dev/null
+)
+check 'SOCKS public listen disables UDP' socks_public_listen_disables_udp_probe
+
+# 内网监听更新时自动启用 UDP 且 ip 固定 127.0.0.1。
+socks_lan_listen_enables_udp_probe() (
+    local tag=socks-loopback dir="$TMP/socks-loopback"
+    NODES_DIR="$dir/nodes"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR"
+    jq -n '{tag:"socks-loopback",protocol:"socks",name:"socks-loopback",port:1080,
+        listen:"::",link_addr:"edge.example",username:"u",password:"p",
+        udp:false,share_link:"socks5://u:p@edge.example:1080#socks-loopback"}' > "$NODES_DIR/$tag.json"
+    _node_identity() { printf same; }
+    _config_jq() { printf '[{"tag":"socks-loopback","listen":"::","settings":{"auth":"password","udp":false}}]'; }
+    _mutate_config() {
+        local filter="${!#}" args=("${@:1:$#-1}")
+        jq -n --argjson cfg '[{"tag":"socks-loopback","listen":"::","settings":{"auth":"password","udp":false}}]' \
+            '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-loopback-config" || return 1
+    }
+    _rewrite_link_addr() { printf '%s' "$2"; }
+    _press_any_key() { :; }
+    printf '192.168.1.10\n192.168.1.10\n' | _update_listen "$tag" >/dev/null 2>&1 || return 1
+    jq -e '.inbounds[0].listen == "192.168.1.10" and .inbounds[0].settings.udp == true and .inbounds[0].settings.ip == "127.0.0.1"' "$TMP/socks-loopback-config" >/dev/null
+)
+check 'SOCKS LAN listen enables UDP with loopback ip' socks_lan_listen_enables_udp_probe
+
+# metadata 写失败时 config 的 listen、udp 与 settings.ip 必须一起回滚。
+socks_listen_rollback_probe() (
+    local tag=socks-rollback meta dir="$TMP/socks-rollback" calls=0
+    NODES_DIR="$dir/nodes" CONFIG_DIR="$dir/confs" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    meta="$NODES_DIR/$tag.json"
+    jq -n '{tag:"socks-rollback",protocol:"socks",name:"socks-rollback",port:1080,
+        listen:"127.0.0.1",link_addr:"127.0.0.1",username:"u",password:"p",
+        udp:true,udp_ip:"127.0.0.1",share_link:"socks5://u:p@127.0.0.1:1080#socks-rollback"}' > "$meta"
+    _node_identity() { printf same; }
+    _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"127.0.0.1"}}]' ;; *) printf 'null' ;; esac; }
+    _mutate_config() {
+        calls=$((calls+1))
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        if [ "$calls" -eq 1 ]; then
+            local cfg='[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"127.0.0.1"}}]'
+            jq -n --argjson cfg "$cfg" '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-main" || return 1
+        elif [ "$calls" -eq 2 ]; then
+            jq -n --argjson cfg '[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"127.0.0.1"}}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-config" || return 1
+        fi
+        return 0
+    }
+    _meta_update() { return 1; }
+    _update_listen_commit_locked "$tag" same :: edge.example '' >/dev/null 2>&1 && return 1
+    jq -e '.inbounds[0].listen == "::" and .inbounds[0].settings.udp == false
+        and (.inbounds[0].settings | has("ip") | not)' "$TMP/socks-rollback-main" >/dev/null || return 1
+    jq -e '.inbounds[0].listen == "127.0.0.1" and .inbounds[0].settings.udp == true
+        and .inbounds[0].settings.ip == "127.0.0.1"' "$TMP/socks-rollback-config" >/dev/null || return 1
+    jq -e '.listen == "127.0.0.1" and .udp == true and .udp_ip == "127.0.0.1"' "$meta" >/dev/null
+)
+check 'SOCKS metadata failure rolls back listen and UDP policy' socks_listen_rollback_probe
+
+# 旧 config 没有 settings.ip 时, 回滚必须删掉临时写入的 ip, 不能留下 null。
+socks_listen_rollback_missing_ip_probe() (
+    local tag=socks-rollback-missing meta dir="$TMP/socks-rollback-missing" calls=0
+    NODES_DIR="$dir/nodes" CONFIG_DIR="$dir/confs" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    meta="$NODES_DIR/$tag.json"
+    jq -n '{tag:"socks-rollback-missing",protocol:"socks",name:"socks-rollback-missing",port:1080,
+        listen:"127.0.0.1",link_addr:"127.0.0.1",username:"u",password:"p",
+        udp:true,udp_ip:"127.0.0.1",share_link:"socks5://u:p@127.0.0.1:1080#socks-rollback-missing"}' > "$meta"
+    _node_identity() { printf same; }
+    _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]' ;; *) printf 'null' ;; esac; }
+    _mutate_config() {
+        calls=$((calls+1))
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        if [ "$calls" -eq 1 ]; then
+            local cfg='[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]'
+            jq -n --argjson cfg "$cfg" '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-missing-main" || return 1
+        elif [ "$calls" -eq 2 ]; then
+            jq -n --argjson cfg '[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-missing-config" || return 1
+        fi
+        return 0
+    }
+    _meta_update() { return 1; }
+    _update_listen_commit_locked "$tag" same :: edge.example '' >/dev/null 2>&1 && return 1
+    jq -e '.inbounds[0].listen == "::" and .inbounds[0].settings.udp == false
+        and (.inbounds[0].settings | has("ip") | not)' "$TMP/socks-rollback-missing-main" >/dev/null || return 1
+    jq -e '.inbounds[0].listen == "127.0.0.1" and .inbounds[0].settings.udp == true
+        and (.inbounds[0].settings | has("ip") | not)' "$TMP/socks-rollback-missing-config" >/dev/null || return 1
+    jq -e '.udp == true and .udp_ip == "127.0.0.1"' "$meta" >/dev/null
+)
+check 'SOCKS rollback removes an ip that did not exist' socks_listen_rollback_missing_ip_probe
+
+# 监听范围决定 UDP 默认策略; 公网/通配必须关闭, 私网/回环必须开启并固定回连 127.0.0.1。
+socks_udp_default_probe() (
+    local listen out
+    for listen in 127.0.0.1 127.2.3.4 10.0.0.1 172.16.0.1 172.31.255.254 \
+                  192.168.1.10 ::1 fc00::1 fd12:3456::1 fe80::1; do
+        out=$(_socks_udp_default "$listen") || return 1
+        [ "$out" = "true 127.0.0.1" ] || return 1
+    done
+    for listen in 0.0.0.0 :: 203.0.113.10 172.15.0.1 172.32.0.1 2001:db8::1 \
+                  127.0.0.1.example 10.example.net; do
+        out=$(_socks_udp_default "$listen") || return 1
+        [ "$out" = "false " ] || return 1
+    done
+)
+check 'SOCKS UDP policy follows listen scope' socks_udp_default_probe
+
+# 分享链接必须能被本仓库导入端原样解析, 且凭据/名称经百分号编码后无损。
+socks_share_link_roundtrip_probe() (
+    local user="xd%user" pass="p@ss:word" name="SOCKS 测试" link out
+    link="socks5://$(_url_encode "$user"):$(_url_encode "$pass")@203.0.113.10:10808#$(_url_encode "$name")"
+    out=$(python3 "$ROOT/support/outbound_link.py" --batch "$link") || return 1
+    jq -e --arg user "$user" --arg pass "$pass" --arg name "$name" '
+        (.links | length) == 1
+        and .links[0].tag == $name
+        and .links[0].protocol == "socks"
+        and .links[0].outbound.settings.user == $user
+        and .links[0].outbound.settings.pass == $pass
+    ' <<< "$out" >/dev/null
+)
+check 'SOCKS share link round-trips through outbound importer' socks_share_link_roundtrip_probe
+
+# 改端口时链接必须换到新端口并保留原凭据与名称。
+socks_port_rebuild_probe() (
+    local dir="$TMP/socks-port" orig newlink
+    NODES_DIR="$dir/nodes"
+    mkdir -p "$NODES_DIR" || return 1
+    orig=$(jq -n '{tag:"xd-socks-10808",name:"SOCKS-10808",protocol:"socks",
+        port:10808,listen:"127.0.0.1",link_addr:"127.0.0.1",
+        username:"xduser",password:"secret",udp:false,
+        share_link:"socks5://xduser:secret@127.0.0.1:10808#SOCKS-10808"}')
+    printf '%s' "$orig" > "$NODES_DIR/xd-socks-10808.json" || return 1
+    newlink=$(_port_txn_build_newmeta "$NODES_DIR/xd-socks-10808.json" "$orig" 10808 10809 \
+        | jq -r '.share_link') || return 1
+    eq "$newlink" "socks5://xduser:secret@127.0.0.1:10809#SOCKS-10809"
+)
+check 'SOCKS port change rebuilds share link with new port' socks_port_rebuild_probe
+
 metadata_unlink_failure_probe() (
     local d="$TMP/metadata-unlink-failure" tag=meta-fail
     mkdir -p "$d/nodes" || return 1

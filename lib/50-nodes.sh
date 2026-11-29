@@ -12,6 +12,7 @@ PROTOCOLS=(
     "vless-ws-cdn|VLESS+WS(无TLS)|none|cdn"
     "shadowsocks|Shadowsocks|none|direct"
     "hysteria2|Hysteria2|tls|direct"
+    "socks|SOCKS5|none|direct"
 )
 
 # ---------------------------------------------------------------------------
@@ -1910,6 +1911,7 @@ _render_template() {
     : "${R_CONGESTION:=}" "${R_BRUTAL_PARAMS_BLOCK:=}" "${R_OBFS_MASK_BLOCK:=}"
     : "${R_TUNNEL_PORT:=}"
     : "${R_FLOW:=}" "${R_DECRYPTION:=none}" "${R_NETWORK:=}"
+    : "${R_USERNAME:=}" "${R_UDP:=false}" "${R_IP_BLOCK:=}"
 
     # 模板已是纯 JSON(无注释),无需 sed 去注释
 
@@ -1931,6 +1933,9 @@ _render_template() {
     p="{{DECRYPTION}}";    content="${content//$p/"$R_DECRYPTION"}"
     p="{{NETWORK}}";      content="${content//$p/"$R_NETWORK"}"
     p="{{AUTH}}";         content="${content//$p/"$R_AUTH"}"
+    p="{{USERNAME}}";     content="${content//$p/"$R_USERNAME"}"
+    p="{{UDP}}";          content="${content//$p/"$R_UDP"}"
+    p="{{SOCKS_IP_BLOCK}}"; content="${content//$p/"$R_IP_BLOCK"}"
     p="{{CERT_FILE}}";    content="${content//$p/"$R_CERT_FILE"}"
     p="{{KEY_FILE}}";     content="${content//$p/"$R_KEY_FILE"}"
     p="{{CONGESTION}}";   content="${content//$p/"$R_CONGESTION"}"
@@ -2425,6 +2430,16 @@ _ask_link_addr() {
     fi
 }
 
+# SOCKS UDP 默认策略: 内网/回环监听默认启用 UDP, 回连地址固定 127.0.0.1;
+# 公网/通配监听默认关闭 UDP, 模板不写入 settings.ip。
+_socks_udp_default() {  # <listen>; stdout: "true 127.0.0.1" / "false "
+    if _is_listen_lan "$1"; then
+        printf 'true 127.0.0.1'
+    else
+        printf 'false '
+    fi
+}
+
 _node_count() {
     local n=0
     for f in "$NODES_DIR"/*.json; do
@@ -2846,6 +2861,7 @@ _add_node() {
         vless-ws-cdn)             _add_vless_ws_cdn ;;
         shadowsocks)              _add_shadowsocks ;;
         hysteria2)                _add_hysteria2 ;;
+        socks)                    _add_socks ;;
         *) _warn "未知协议" ;;
     esac
     _press_any_key
@@ -3379,6 +3395,75 @@ _add_shadowsocks() {
         --argjson port "$port" --arg listen "$listen" --arg addr "$addr" \
         --arg method "$method" --arg password "$password" --arg link "$link" \
         '{tag:$tag,name:$name,protocol:$proto,port:$port,listen:$listen,link_addr:$addr,method:$method,password:$password,share_link:$link}')
+    _commit_node_txn "$tag" "$inbound" "$meta_json" || return 1
+
+    _success "节点 [${name}] 创建成功"
+    echo -e "  ${CYAN}分享链接:${NC} ${link}"
+}
+
+# ---------------------------------------------------------------------------
+# 协议7: SOCKS5(账号密码认证, 默认仅本机监听并启用 UDP)
+# ---------------------------------------------------------------------------
+_add_socks() {
+    echo -e "\n  ${CYAN}=== SOCKS5 (账号密码认证) ===${NC}"
+    _warn "SOCKS 不加密, 默认仅监听 127.0.0.1; 对外提供时请自行评估风险"
+
+    # 创建固定使用回环监听, 因此默认启用 UDP; 更新监听时再按范围调整。
+    local udp=false udp_ip=""
+    read -r udp udp_ip <<< "$(_socks_udp_default "127.0.0.1")"
+
+    local port_proto="tcp"
+    [ "$udp" = "true" ] && port_proto=""
+    local port; port=$(_input_port "$port_proto") || return 1
+
+    local username
+    username="xd$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    read -rp "  用户名 (默认 ${username}): " custom_user
+    username=${custom_user:-$username}
+    _validate_json_text "$username" || { _error "用户名含非法字符(双引号/反斜杠/换行/制表符或 {{), 请更换"; return 1; }
+    [ -n "$username" ] || { _error "用户名不能为空"; return 1; }
+
+    local password
+    password=$(head -c 18 /dev/urandom | base64 | tr -d '\n=+/' | head -c 24)
+    read -rp "  密码 (默认随机): " custom_pw
+    password=${custom_pw:-$password}
+    _validate_json_text "$password" || { _error "密码含非法字符(双引号/反斜杠/换行/制表符或 {{), 请更换"; return 1; }
+    [ -n "$password" ] || { _error "密码不能为空"; return 1; }
+
+    local default_name="SOCKS-${port}"
+    _node_name_prompt || return 1
+
+    local tag="xd-socks-${port}"
+    local listen="127.0.0.1"
+    # 默认仅本机可达: 链接地址跟随监听, 需要转发到内网/公网时再改。
+    local addr
+    read -rp "  客户端连接地址 (回车用 127.0.0.1): " addr || { _warn "输入已结束, 已取消"; return 1; }
+    addr=${addr:-127.0.0.1}
+
+    local ip_block=""
+    if [ "$udp" = "true" ]; then
+        ip_block=",
+        \"ip\": \"$udp_ip\""
+    fi
+    R_LISTEN="$listen" R_PORT="$port" R_TAG="$tag" \
+        R_USERNAME="$username" R_PASSWORD="$password" R_UDP="$udp" R_IP_BLOCK="$ip_block"
+    local inbound
+    inbound=$(_render_template "$(_tpl_path socks)") || return 1
+
+    # SOCKS 链接 userinfo: 用户名/密码分别百分号编码, 冒号作分隔符保留。
+    local link_ip; link_ip=$(_link_host "$addr")
+    local link
+    link="socks5://$(_url_encode "$username"):$(_url_encode "$password")@${link_ip}:${port}#$(_url_encode "$name")"
+
+    local meta_json
+    meta_json=$(jq -n \
+        --arg tag "$tag" --arg name "$name" --arg proto "socks" \
+        --argjson port "$port" --arg listen "$listen" --arg addr "$addr" \
+        --arg username "$username" --arg password "$password" \
+        --argjson udp "$udp" --arg udp_ip "$udp_ip" --arg link "$link" \
+        '{tag:$tag,name:$name,protocol:$proto,port:$port,listen:$listen,link_addr:$addr,auth:$username,
+          username:$username,password:$password,udp:$udp,
+          udp_ip:(if $udp then $udp_ip else null end),share_link:$link}')
     _commit_node_txn "$tag" "$inbound" "$meta_json" || return 1
 
     _success "节点 [${name}] 创建成功"
@@ -4454,6 +4539,7 @@ _tpl_path() {
         vless-ws-cdn)             echo "/opt/xray-deploy/templates/vless-ws-cdn.server.jsonc" ;;
         shadowsocks)              echo "/opt/xray-deploy/templates/shadowsocks.server.jsonc" ;;
         hysteria2)                echo "/opt/xray-deploy/templates/hysteria2.server.jsonc" ;;
+        socks)                    echo "/opt/xray-deploy/templates/socks.server.jsonc" ;;
     esac
 }
 
@@ -4521,6 +4607,7 @@ _view_nodes() {
             if [ "$auth" != "—" ]; then
                 case "$proto" in
                     hysteria2) echo -e "  认证密码: ${auth}" ;;
+                    socks)     echo -e "  认证用户: ${auth}" ;;
                     *)         echo -e "  认证算法: ${auth}" ;;
                 esac
             fi
@@ -5069,6 +5156,17 @@ _port_txn_build_newmeta() {
     case "$proto" in
         vless-enc) newlink=$(_rebuild_vless_enc_link "$tmpm") || rebuild_rc=1 ;;
         vless-xhttp-cdn|vless-ws-cdn) newlink=$(_rebuild_cdn_link "$tmpm") || rebuild_rc=1 ;;
+        socks)
+            local s_user s_pass s_addr
+            s_user=$(jq -r '.username // empty' "$tmpm") || rebuild_rc=1
+            s_pass=$(jq -r '.password // empty' "$tmpm") || rebuild_rc=1
+            s_addr=$(jq -r '.link_addr // empty' "$tmpm") || rebuild_rc=1
+            if [ -n "$s_user" ] && [ -n "$s_addr" ]; then
+                newlink="socks5://$(_url_encode "$s_user"):$(_url_encode "$s_pass")@$(_link_host "$s_addr"):${newport}#$(_url_encode "$new_name")"
+            else
+                rebuild_rc=1
+            fi
+            ;;
         *)
             local oldlink
             oldlink=$(jq -r '.share_link // empty' <<< "$orig" 2>/dev/null)
@@ -5404,6 +5502,11 @@ _modify_port() {
         hysteria2) port_proto="udp" ;;
         shadowsocks)
             case "$(_inbound_network "$tag")" in *udp*) port_proto="udp" ;; esac ;;
+        socks)
+            case "$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .settings.udp // false' 2>/dev/null)" in
+                true) port_proto="" ;;
+            esac
+            ;;
     esac
     local newport; newport=$(_input_port "$port_proto" "$tag") || return 1
 
@@ -5479,6 +5582,17 @@ _modify_port() {
     case "$proto" in
         vless-enc) newlink=$(_rebuild_vless_enc_link "$tmpm") || rebuild_rc=1 ;;
         vless-xhttp-cdn|vless-ws-cdn) newlink=$(_rebuild_cdn_link "$tmpm") || rebuild_rc=1 ;;
+        socks)
+            local s_user s_pass s_addr
+            s_user=$(jq -r '.username // empty' "$tmpm") || rebuild_rc=1
+            s_pass=$(jq -r '.password // empty' "$tmpm") || rebuild_rc=1
+            s_addr=$(jq -r '.link_addr // empty' "$tmpm") || rebuild_rc=1
+            if [ -n "$s_user" ] && [ -n "$s_addr" ]; then
+                newlink="socks5://$(_url_encode "$s_user"):$(_url_encode "$s_pass")@$(_link_host "$s_addr"):${newport}#$(_url_encode "$new_name")"
+            else
+                rebuild_rc=1
+            fi
+            ;;
         *)
             # 其它协议用@后host:port锚定替换；path/sni/name里的端口不改。
             local oldlink; oldlink=$(jq -r '.share_link' "$meta" 2>/dev/null)
@@ -5528,16 +5642,32 @@ _update_listen_commit_locked() {
     }
     had_listen=$(jq -r '.[0] | has("listen")' <<< "$old_inbound")
     oldlisten=$(jq -c '.[0].listen' <<< "$old_inbound")
-    if ! _mutate_config --arg t "$tag" --arg l "$newlisten" \
-         '(.inbounds[] | select(.tag == $t) | .listen) = $l'; then
+    # SOCKS UDP 策略随监听范围自动调整: 内网/回环 -> udp+ip, 公网 -> 关闭并删 ip。
+    local socks_policy="false" socks_udp="false" socks_ip="" old_socks_ip="" had_socks_ip="false"
+    local old_socks_udp="" had_socks_udp="false"
+    if [ "$(jq -r '.protocol // empty' "$meta" 2>/dev/null)" = "socks" ]; then
+        socks_policy="true"
+        read -r socks_udp socks_ip <<< "$(_socks_udp_default "$newlisten")"
+        socks_ip="${socks_ip:-}"
+        old_socks_udp=$(jq -c '.[0].settings.udp // null' <<< "$old_inbound" 2>/dev/null)
+        had_socks_udp=$(jq -r '.[0] | (.settings | type == "object" and has("udp"))' <<< "$old_inbound" 2>/dev/null)
+        old_socks_ip=$(jq -c '.[0].settings.ip // null' <<< "$old_inbound" 2>/dev/null)
+        had_socks_ip=$(jq -r '.[0] | (.settings | type == "object" and has("ip"))' <<< "$old_inbound" 2>/dev/null)
+    fi
+    if ! _mutate_config --arg t "$tag" --arg l "$newlisten" --arg a "$socks_ip" \
+         --argjson u "$socks_policy" --argjson udp "$socks_udp" \
+         '(.inbounds[] | select(.tag == $t)) |= (.listen = $l
+             | if $u then (.settings.udp = $udp | if $udp then (.settings.ip = $a) else del(.settings.ip) end) else . end)'; then
         _error "监听修改失败, 已回滚"
         return 1
     fi
     if [ -n "$newlink" ]; then
         if _meta_update "$meta" '.listen=$l | .link_addr=$a
+            | (if $u then (.udp=$udp | if $udp then .udp_ip=$i else del(.udp_ip) end) else . end)
             | (if has("preferred_addr") then .preferred_addr=$a else . end)
             | .share_link=$link' \
-            --arg l "$newlisten" --arg a "$newaddr" --arg link "$newlink"; then
+            --arg l "$newlisten" --arg a "$newaddr" --arg link "$newlink" \
+            --argjson u "$socks_policy" --argjson udp "$socks_udp" --arg i "$socks_ip"; then
             if [ "$(jq -r '.protocol // empty' "$meta" 2>/dev/null)" = "hysteria2" ]; then
                 _hy2_sync_derived "$meta" || _warn "分享链接未完成同步(原因见上方告警), 请核对 ${meta}"
             fi
@@ -5545,8 +5675,10 @@ _update_listen_commit_locked() {
         fi
     else
         if _meta_update "$meta" '.listen=$l | .link_addr=$a
+            | (if $u then (.udp=$udp | if $udp then .udp_ip=$i else del(.udp_ip) end) else . end)
             | (if has("preferred_addr") then .preferred_addr=$a else . end)' \
-            --arg l "$newlisten" --arg a "$newaddr"; then
+            --arg l "$newlisten" --arg a "$newaddr" \
+            --argjson u "$socks_policy" --argjson udp "$socks_udp" --arg i "$socks_ip"; then
             if [ "$(jq -r '.protocol // empty' "$meta" 2>/dev/null)" = "hysteria2" ]; then
                 _hy2_sync_derived "$meta" || _warn "分享链接未完成同步(原因见上方告警), 请核对 ${meta}"
             fi
@@ -5555,7 +5687,13 @@ _update_listen_commit_locked() {
     fi
     _error "监听元数据写入失败, 正在恢复 config 监听..."
     if ! _mutate_config --arg t "$tag" --argjson old "$oldlisten" --argjson had "$had_listen" \
-        '(.inbounds[] | select(.tag == $t)) |= (if $had then .listen=$old else del(.listen) end)'; then
+        --argjson u "$socks_policy" --argjson oldudp "$old_socks_udp" --argjson hadudp "$had_socks_udp" \
+        --argjson oldip "$old_socks_ip" --argjson hadip "$had_socks_ip" \
+        '(.inbounds[] | select(.tag == $t)) |= (if $had then .listen=$old else del(.listen) end)
+         | (if $u then (.inbounds[] | select(.tag == $t)) |=
+             (.settings.udp = (if $hadudp then $oldudp else false end)
+              | (if $hadip then .settings.ip=$oldip else del(.settings.ip) end))
+            else . end)'; then
         _error "config 监听回滚失败, 请手动检查节点与 metadata"
     fi
     return 1
@@ -5622,6 +5760,19 @@ _update_listen() {
             _validate_domain "$newaddr" || { _warn "CDN 节点须填域名, 而非 IP"; _press_any_key; return; }
         fi
         ;;
+    socks)
+        if _is_listen_loopback "$newlisten"; then
+            echo -e "  ${YELLOW}监听已改为回环, 该节点仅本机可达${NC}"
+            echo -e "  当前链接服务器地址: ${oldaddr}"
+            read -rp "  链接服务器地址 (回车保持当前地址 ${oldaddr}): " newaddr
+            newaddr=${newaddr:-$oldaddr}
+        else
+            echo -e "  监听已改为全监听(${newlisten}), 该节点对外可达"
+            local pubip; pubip=$(_get_public_ip)
+            read -rp "  请输入链接服务器地址(公网 IP/域名, 默认 ${pubip}): " newaddr
+            newaddr=${newaddr:-$pubip}
+        fi
+        ;;
     *)
         if _is_listen_loopback "$newlisten"; then
             echo -e "  ${YELLOW}监听已改为回环, 该节点仅本机可达(适合 cloudflared 回源)${NC}"
@@ -5637,6 +5788,18 @@ _update_listen() {
     esac
     [ -z "$newaddr" ] && newaddr="$oldaddr"
 
+    # SOCKS UDP 默认策略由新监听决定, 不再单独询问。
+    local socks_udp_note=""
+    if [ "$proto" = "socks" ]; then
+        local socks_udp_tmp
+        read -r socks_udp_tmp <<< "$(_socks_udp_default "$newlisten")"
+        if [ "$socks_udp_tmp" = "true" ]; then
+            socks_udp_note="UDP 已启用 (回连地址 127.0.0.1)"
+        else
+            socks_udp_note="公网监听已关闭 UDP"
+        fi
+    fi
+
     # 地址改写统一 _rewrite_link_addr；失败时仅更新权威记录。
     local oldlink newlink
     oldlink=$(jq -r '.share_link' "$meta" 2>/dev/null)
@@ -5649,6 +5812,7 @@ _update_listen() {
         return 1
     fi
     _success "监听已更新为 ${newlisten}, 链接地址更新为 ${newaddr}"
+    [ -n "$socks_udp_note" ] && echo -e "  ${CYAN}${socks_udp_note}${NC}"
     _press_any_key
 }
 
