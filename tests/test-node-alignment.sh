@@ -979,8 +979,9 @@ socks_udp_ip_probe() (
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { printf '198.51.100.20'; }
     _input_port() { printf '20808'; }
+    _node_name_prompt() { name="SOCKS-20808"; }
     _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-inbound.json"; printf '%s' "$3" > "$TMP/socks-meta.json"; }
-    printf '2\n\n\n\n\n203.0.113.7\n' | _add_socks >/dev/null 2>&1 || return 1
+    printf '2\n\n\n\n203.0.113.7\n' | _add_socks >/dev/null 2>&1 || return 1
     jq -e '.port == 20808 and .settings.udp == true and .settings.ip == "203.0.113.7"' "$TMP/socks-inbound.json" >/dev/null || return 1
     jq -e '.udp_ip == "203.0.113.7" and .link_addr == "127.0.0.1"' "$TMP/socks-meta.json" >/dev/null
 )
@@ -992,8 +993,9 @@ socks_udp_ip_default_probe() (
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { printf '198.51.100.20'; }
     _input_port() { printf '20809'; }
+    _node_name_prompt() { name="SOCKS-20809"; }
     _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-default-inbound.json"; printf '%s' "$3" > "$TMP/socks-default-meta.json"; }
-    printf '2\n\n\n\n\n\n' | _add_socks >/dev/null 2>&1 || return 1
+    printf '2\n\n\n\n\n' | _add_socks >/dev/null 2>&1 || return 1
     jq -e '.port == 20809 and .settings.ip == "198.51.100.20"' "$TMP/socks-default-inbound.json" >/dev/null || return 1
     jq -e '.udp_ip == "198.51.100.20"' "$TMP/socks-default-meta.json" >/dev/null
 )
@@ -1023,6 +1025,24 @@ socks_listen_udp_ip_probe() (
     jq -e '.listen == "::" and .link_addr == "edge.example"' "$meta" >/dev/null
 )
 check 'SOCKS listen update keeps a separate UDP ip' socks_listen_udp_ip_probe
+
+# 旧版 SOCKS 元数据没有 udp_ip 时, 监听更新应从 config 的 settings.ip 取旧值。
+socks_listen_legacy_ip_probe() (
+    local tag=socks-legacy dir="$TMP/socks-legacy"
+    NODES_DIR="$dir/nodes" CONFIG_DIR="$dir/confs" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    jq -n '{tag:"socks-legacy",protocol:"socks",name:"socks-legacy",port:1080,
+        listen:"127.0.0.1",link_addr:"127.0.0.1",username:"u",password:"p",
+        udp:true,share_link:"socks5://u:p@127.0.0.1:1080#socks-legacy"}' > "$NODES_DIR/$tag.json"
+    _node_identity() { printf same; }
+    _config_jq() { printf '203.0.113.7'; }
+    _rewrite_link_addr() { printf '%s' "$2"; }
+    _update_listen_commit() { printf '%s' "$6" > "$TMP/socks-legacy-ip"; }
+    _press_any_key() { :; }
+    printf '127.0.0.1\n\n\n\n' | _update_listen "$tag" >/dev/null 2>&1 || return 1
+    [ "$(cat "$TMP/socks-legacy-ip")" = "203.0.113.7" ]
+)
+check 'SOCKS listen update falls back to config ip for legacy metadata' socks_listen_legacy_ip_probe
 
 # SOCKS 改为回环监听时, 回车必须保持现有链接地址, 不能被重置成 127.0.0.1。
 socks_loopback_keep_addr_probe() (
@@ -1111,11 +1131,12 @@ socks_udp_ip_validation_probe() (
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { return 1; }
     _input_port() { printf '20810'; }
+    _node_name_prompt() { name="SOCKS-20810"; }
     _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-validation-inbound.json"; printf '%s' "$3" > "$TMP/socks-validation-meta.json"; }
-    printf '2\n\n\n\n\n0.0.0.0\n::\nexample.com\n203.0.113.9\n' | _add_socks >/dev/null 2>&1 || return 1
+    printf '2\n\n\n\n0.0.0.0\n::\nexample.com\n203.0.113.9\n' | _add_socks >/dev/null 2>&1 || return 1
     jq -e '.port == 20810 and .settings.ip == "203.0.113.9"' "$TMP/socks-validation-inbound.json" >/dev/null || return 1
     : > "$TMP/socks-validation-inbound.json"
-    printf '2\n\n\n\n\n203.0.113.10\n' | _add_socks >/dev/null 2>&1 || return 1
+    printf '2\n\n\n\n203.0.113.10\n' | _add_socks >/dev/null 2>&1 || return 1
     jq -e '.settings.ip == "203.0.113.10"' "$TMP/socks-validation-inbound.json" >/dev/null || return 1
     printf '203.0.113.10\n' | _add_socks >/dev/null 2>&1 && return 1
     _update_listen_commit_locked socks-x same :: edge.example '' 0.0.0.0 >/dev/null 2>&1 && return 1

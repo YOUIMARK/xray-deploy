@@ -5831,7 +5831,15 @@ _update_listen() {
 
     # SOCKS UDP 的回连地址与链接地址独立: 开启 UDP 时必须单独确认服务端本机 IP。
     if [ "$proto" = "socks" ] && [ "$(jq -r '.udp // false' "$meta" 2>/dev/null)" = "true" ]; then
-        local curudpip; curudpip=$(jq -r '.udp_ip // empty' "$meta" 2>/dev/null)
+        local curudpip
+        curudpip=$(jq -r '.udp_ip // empty' "$meta" 2>/dev/null)
+        if [ -z "$curudpip" ]; then
+            # 旧版元数据没有 udp_ip: 以 config 的实际 settings.ip 为准, 避免提示默认值
+            # 与正在生效的 UDP 回连地址不一致。
+            curudpip=$(_config_jq -r --arg t "$tag" \
+                '.inbounds[]? | select(.tag == $t) | .settings.ip // empty' 2>/dev/null)
+            _valid_socks_udp_ip "$curudpip" || curudpip=""
+        fi
         newudpip=$(_ask_socks_udp_ip "$curudpip") || {
             _error "未获取到 UDP 回连地址(输入已结束), 监听未更新"; _press_any_key; return 1
         }
