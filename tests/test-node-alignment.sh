@@ -978,9 +978,10 @@ socks_udp_ip_probe() (
     NODES_DIR="$dir/nodes"
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { printf '198.51.100.20'; }
-    _commit_node_txn() { printf '%s' "$2" > "$TMP/socks-inbound.json"; printf '%s' "$3" > "$TMP/socks-meta.json"; }
-    printf '2\n20808\n\n\n\n203.0.113.7\n' | _add_socks >/dev/null 2>&1 || return 1
-    jq -e '.settings.udp == true and .settings.ip == "203.0.113.7"' "$TMP/socks-inbound.json" >/dev/null || return 1
+    _input_port() { printf '20808'; }
+    _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-inbound.json"; printf '%s' "$3" > "$TMP/socks-meta.json"; }
+    printf '2\n\n\n\n\n203.0.113.7\n' | _add_socks >/dev/null 2>&1 || return 1
+    jq -e '.port == 20808 and .settings.udp == true and .settings.ip == "203.0.113.7"' "$TMP/socks-inbound.json" >/dev/null || return 1
     jq -e '.udp_ip == "203.0.113.7" and .link_addr == "127.0.0.1"' "$TMP/socks-meta.json" >/dev/null
 )
 check 'SOCKS creation asks a dedicated UDP ip' socks_udp_ip_probe
@@ -990,9 +991,10 @@ socks_udp_ip_default_probe() (
     NODES_DIR="$dir/nodes"
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { printf '198.51.100.20'; }
-    _commit_node_txn() { printf '%s' "$2" > "$TMP/socks-default-inbound.json"; printf '%s' "$3" > "$TMP/socks-default-meta.json"; }
-    printf '2\n20809\n\n\n\n\n' | _add_socks >/dev/null 2>&1 || return 1
-    jq -e '.settings.ip == "198.51.100.20"' "$TMP/socks-default-inbound.json" >/dev/null || return 1
+    _input_port() { printf '20809'; }
+    _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-default-inbound.json"; printf '%s' "$3" > "$TMP/socks-default-meta.json"; }
+    printf '2\n\n\n\n\n\n' | _add_socks >/dev/null 2>&1 || return 1
+    jq -e '.port == 20809 and .settings.ip == "198.51.100.20"' "$TMP/socks-default-inbound.json" >/dev/null || return 1
     jq -e '.udp_ip == "198.51.100.20"' "$TMP/socks-default-meta.json" >/dev/null
 )
 check 'SOCKS creation defaults UDP ip to detected address' socks_udp_ip_default_probe
@@ -1008,13 +1010,37 @@ socks_listen_udp_ip_probe() (
         udp:true,udp_ip:"203.0.113.7",share_link:"socks5://u:p@127.0.0.1:1080#socks-listen"}' > "$meta"
     _node_identity() { printf same; }
     _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"socks-listen","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"203.0.113.7"}}]' ;; *) printf 'null' ;; esac; }
-    _mutate_config() { return 0; }
+    _mutate_config() {
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        jq -n --argjson cfg '[{"tag":"socks-listen","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"203.0.113.7"}}]' \
+            '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-listen-config" || return 1
+    }
     _update_listen_commit_locked "$tag" same :: edge.example \
         'socks5://u:p@edge.example:1080#socks-listen' 198.51.100.30 || return 1
+    jq -e '.inbounds[0].listen == "::" and .inbounds[0].settings.ip == "198.51.100.30"' "$TMP/socks-listen-config" >/dev/null || return 1
     jq -e '.listen == "::" and .link_addr == "edge.example" and .udp_ip == "198.51.100.30"' "$meta" >/dev/null || return 1
     jq -e '.listen == "::" and .link_addr == "edge.example"' "$meta" >/dev/null
 )
 check 'SOCKS listen update keeps a separate UDP ip' socks_listen_udp_ip_probe
+
+# SOCKS 改为回环监听时, 回车必须保持现有链接地址, 不能被重置成 127.0.0.1。
+socks_loopback_keep_addr_probe() (
+    local tag=socks-loopback dir="$TMP/socks-loopback"
+    NODES_DIR="$dir/nodes"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR"
+    jq -n '{tag:"socks-loopback",protocol:"socks",name:"socks-loopback",port:1080,
+        listen:"::",link_addr:"edge.example",username:"u",password:"p",
+        udp:false,share_link:"socks5://u:p@edge.example:1080#socks-loopback"}' > "$NODES_DIR/$tag.json"
+    _node_identity() { printf same; }
+    _get_public_ip() { printf '198.51.100.20'; }
+    _rewrite_link_addr() { printf '%s' "$2"; }
+    _update_listen_commit() { printf '%s' "$4" > "$TMP/socks-loopback-addr"; return 0; }
+    _press_any_key() { :; }
+    printf '127.0.0.1\n\n' | _update_listen "$tag" >/dev/null 2>&1 || return 1
+    [ "$(cat "$TMP/socks-loopback-addr")" = "edge.example" ]
+)
+check 'SOCKS loopback listen keeps the existing link address' socks_loopback_keep_addr_probe
 
 # metadata 写失败时 config 的 listen 与 settings.ip 必须一起回滚。
 socks_listen_rollback_probe() (
@@ -1029,29 +1055,68 @@ socks_listen_rollback_probe() (
     _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"203.0.113.7"}}]' ;; *) printf 'null' ;; esac; }
     _mutate_config() {
         calls=$((calls+1))
-        if [ "$calls" -eq 2 ]; then
-            printf '%s\n' "$*" > "$TMP/socks-rollback-args"
-            jq -n --argjson old '"127.0.0.1"' --argjson oldip '"203.0.113.7"' \
-                '{tag:"socks-rollback",listen:$old,settings:{auth:"password",udp:true,ip:$oldip}}' \
-                > "$TMP/socks-rollback-config"
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        if [ "$calls" -eq 1 ]; then
+            local cfg='[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"203.0.113.7"}}]'
+            jq -n --argjson cfg "$cfg" '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-main" || return 1
+        elif [ "$calls" -eq 2 ]; then
+            jq -n --argjson cfg '[{"tag":"socks-rollback","listen":"127.0.0.1","settings":{"auth":"password","udp":true,"ip":"203.0.113.7"}}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-config" || return 1
         fi
         return 0
     }
     _meta_update() { return 1; }
     _update_listen_commit_locked "$tag" same :: edge.example '' 198.51.100.30 >/dev/null 2>&1 && return 1
-    jq -e '.listen == "127.0.0.1" and .settings.ip == "203.0.113.7"' "$TMP/socks-rollback-config" >/dev/null || return 1
+    jq -e '.inbounds[0].listen == "::" and .inbounds[0].settings.ip == "198.51.100.30"' "$TMP/socks-rollback-main" >/dev/null || return 1
+    jq -e '.inbounds[0].listen == "127.0.0.1" and .inbounds[0].settings.ip == "203.0.113.7"' "$TMP/socks-rollback-config" >/dev/null || return 1
     jq -e '.listen == "127.0.0.1" and .udp_ip == "203.0.113.7"' "$meta" >/dev/null
 )
 check 'SOCKS metadata failure rolls back listen and UDP ip' socks_listen_rollback_probe
+
+# 旧 config 没有 settings.ip 时, 回滚必须删掉临时写入的 ip, 不能留下 null。
+socks_listen_rollback_missing_ip_probe() (
+    local tag=socks-rollback-missing meta dir="$TMP/socks-rollback-missing" calls=0
+    NODES_DIR="$dir/nodes" CONFIG_DIR="$dir/confs" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    meta="$NODES_DIR/$tag.json"
+    jq -n '{tag:"socks-rollback-missing",protocol:"socks",name:"socks-rollback-missing",port:1080,
+        listen:"127.0.0.1",link_addr:"127.0.0.1",username:"u",password:"p",
+        udp:true,udp_ip:"203.0.113.7",share_link:"socks5://u:p@127.0.0.1:1080#socks-rollback-missing"}' > "$meta"
+    _node_identity() { printf same; }
+    _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]' ;; *) printf 'null' ;; esac; }
+    _mutate_config() {
+        calls=$((calls+1))
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        if [ "$calls" -eq 1 ]; then
+            local cfg='[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]'
+            jq -n --argjson cfg "$cfg" '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-missing-main" || return 1
+        elif [ "$calls" -eq 2 ]; then
+            jq -n --argjson cfg '[{"tag":"socks-rollback-missing","listen":"127.0.0.1","settings":{"auth":"password","udp":true}}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/socks-rollback-missing-config" || return 1
+        fi
+        return 0
+    }
+    _meta_update() { return 1; }
+    _update_listen_commit_locked "$tag" same :: edge.example '' 198.51.100.30 >/dev/null 2>&1 && return 1
+    jq -e '.inbounds[0].settings.ip == "198.51.100.30"' "$TMP/socks-rollback-missing-main" >/dev/null || return 1
+    jq -e '(.inbounds[0].settings | has("ip")) == false and .inbounds[0].listen == "127.0.0.1"' "$TMP/socks-rollback-missing-config" >/dev/null
+)
+check 'SOCKS rollback removes an ip that did not exist' socks_listen_rollback_missing_ip_probe
 
 socks_udp_ip_validation_probe() (
     local dir="$TMP/socks-validation" rc=0
     NODES_DIR="$dir/nodes"
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     _get_public_ip() { return 1; }
-    _commit_node_txn() { printf '%s' "$2" > "$TMP/socks-validation-inbound.json"; printf '%s' "$3" > "$TMP/socks-validation-meta.json"; }
-    printf '2\n20810\n\n\n0.0.0.0\n::\nexample.com\n203.0.113.9\n' | _add_socks >/dev/null 2>&1 || return 1
-    jq -e '.settings.ip == "203.0.113.9"' "$TMP/socks-validation-inbound.json" >/dev/null || return 1
+    _input_port() { printf '20810'; }
+    _commit_node_txn_locked() { printf '%s' "$2" > "$TMP/socks-validation-inbound.json"; printf '%s' "$3" > "$TMP/socks-validation-meta.json"; }
+    printf '2\n\n\n\n\n0.0.0.0\n::\nexample.com\n203.0.113.9\n' | _add_socks >/dev/null 2>&1 || return 1
+    jq -e '.port == 20810 and .settings.ip == "203.0.113.9"' "$TMP/socks-validation-inbound.json" >/dev/null || return 1
+    : > "$TMP/socks-validation-inbound.json"
+    printf '2\n\n\n\n\n203.0.113.10\n' | _add_socks >/dev/null 2>&1 || return 1
+    jq -e '.settings.ip == "203.0.113.10"' "$TMP/socks-validation-inbound.json" >/dev/null || return 1
     printf '203.0.113.10\n' | _add_socks >/dev/null 2>&1 && return 1
     _update_listen_commit_locked socks-x same :: edge.example '' 0.0.0.0 >/dev/null 2>&1 && return 1
     return 0

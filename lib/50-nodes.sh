@@ -2448,8 +2448,11 @@ _valid_socks_udp_ip() {
 # ---------------------------------------------------------------------------
 _ask_socks_udp_ip() {
     local current="${1:-}" def="" hint
-    def=$(_get_public_ip 2>/dev/null) || def=""
-    [ -n "$def" ] || def="$current"
+    if [ -n "$current" ]; then
+        def="$current"
+    else
+        def=$(_get_public_ip 2>/dev/null) || def=""
+    fi
     if [ -n "$def" ]; then
         hint="回车默认 ${def}"
     else
@@ -3455,7 +3458,8 @@ _add_socks() {
     [ "$udp" = "true" ] && port_proto=""
     local port; port=$(_input_port "$port_proto") || return 1
 
-    local username="xd$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    local username
+    username="xd$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     read -rp "  用户名 (默认 ${username}): " custom_user
     username=${custom_user:-$username}
     _validate_json_text "$username" || { _error "用户名含非法字符(双引号/反斜杠/换行/制表符或 {{), 请更换"; return 1; }
@@ -5684,7 +5688,7 @@ _update_listen_commit_locked() {
     oldlisten=$(jq -c '.[0].listen' <<< "$old_inbound")
     # settings.ip 是 SOCKS UDP 的服务端回连地址, 与 link_addr 独立: 只接受调用方显式
     # 传入的合法 IP; 未传(空)时保持原值, 绝不从监听/链接地址推导。
-    local socks_ip_update="false" socks_ip="" old_socks_ip=""
+    local socks_ip_update="false" socks_ip="" old_socks_ip="" had_socks_ip="false"
     if [ -n "$newudpip" ]; then
         if ! _valid_socks_udp_ip "$newudpip"; then
             _error "UDP 回连地址必须是合法的单播 IP, 监听未更新"
@@ -5693,6 +5697,7 @@ _update_listen_commit_locked() {
         socks_ip_update="true"
         socks_ip="$newudpip"
         old_socks_ip=$(jq -c '.[0].settings.ip // null' <<< "$old_inbound" 2>/dev/null)
+        had_socks_ip=$(jq -r '.[0] | (.settings | type == "object" and has("ip"))' <<< "$old_inbound" 2>/dev/null)
     fi
     if ! _mutate_config --arg t "$tag" --arg l "$newlisten" --arg a "$socks_ip" --argjson u "$socks_ip_update" \
          '(.inbounds[] | select(.tag == $t)) |= (.listen = $l | if $u then (.settings.ip = $a) else . end)'; then
@@ -5725,13 +5730,10 @@ _update_listen_commit_locked() {
     fi
     _error "监听元数据写入失败, 正在恢复 config 监听..."
     if ! _mutate_config --arg t "$tag" --argjson old "$oldlisten" --argjson had "$had_listen" \
-        --argjson u "$socks_ip_update" --arg i "$socks_ip" \
-        --argjson oldip "$old_socks_ip" \
+        --argjson u "$socks_ip_update" --argjson oldip "$old_socks_ip" \
+        --argjson hadip "$had_socks_ip" \
         '(.inbounds[] | select(.tag == $t)) |= (if $had then .listen=$old else del(.listen) end)
-         | (if $u then (.inbounds[] | select(.tag == $t))
-             |= (if (.settings | type == "object" and has("ip")) then .settings.ip=$oldip
-                 else (if (.settings | type == "object") then del(.settings.ip) else . end) end)
-            else . end)'; then
+         | (if $u then (.inbounds[] | select(.tag == $t)) |= (if $hadip then .settings.ip=$oldip else del(.settings.ip) end) else . end)'; then
         _error "config 监听回滚失败, 请手动检查节点与 metadata"
     fi
     return 1
@@ -5803,8 +5805,8 @@ _update_listen() {
         if _is_listen_loopback "$newlisten"; then
             echo -e "  ${YELLOW}监听已改为回环, 该节点仅本机可达${NC}"
             echo -e "  当前链接服务器地址: ${oldaddr}"
-            read -rp "  链接服务器地址 (回车用 127.0.0.1): " newaddr
-            newaddr=${newaddr:-127.0.0.1}
+            read -rp "  链接服务器地址 (回车保持当前地址 ${oldaddr}): " newaddr
+            newaddr=${newaddr:-$oldaddr}
         else
             echo -e "  监听已改为全监听(${newlisten}), 该节点对外可达"
             local pubip; pubip=$(_get_public_ip)
@@ -5830,7 +5832,6 @@ _update_listen() {
     # SOCKS UDP 的回连地址与链接地址独立: 开启 UDP 时必须单独确认服务端本机 IP。
     if [ "$proto" = "socks" ] && [ "$(jq -r '.udp // false' "$meta" 2>/dev/null)" = "true" ]; then
         local curudpip; curudpip=$(jq -r '.udp_ip // empty' "$meta" 2>/dev/null)
-        echo -e "  ${YELLOW}UDP 回连地址是客户端访问 UDP 时连接的服务端本机 IP, 与链接服务器地址无关${NC}"
         newudpip=$(_ask_socks_udp_ip "$curudpip") || {
             _error "未获取到 UDP 回连地址(输入已结束), 监听未更新"; _press_any_key; return 1
         }
