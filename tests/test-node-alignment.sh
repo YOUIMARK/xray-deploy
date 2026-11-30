@@ -1068,6 +1068,37 @@ socks_listen_rollback_probe() (
 )
 check 'SOCKS metadata failure rolls back listen and UDP policy' socks_listen_rollback_probe
 
+# 非 SOCKS 节点没有 settings.udp/ip, 回滚仍须把合法的 JSON 默认值交给 jq。
+non_socks_listen_rollback_probe() (
+    local tag=vless-rollback meta dir="$TMP/vless-rollback" calls=0
+    NODES_DIR="$dir/nodes" CONFIG_DIR="$dir/confs" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    rm -rf "$dir"; mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    meta="$NODES_DIR/$tag.json"
+    jq -n '{tag:"vless-rollback",protocol:"vless",name:"vless-rollback",port:443,
+        listen:"127.0.0.1",link_addr:"edge.example",
+        share_link:"vless://id@edge.example:443#vless-rollback"}' > "$meta"
+    _node_identity() { printf same; }
+    _config_jq() { case "$*" in *inbounds*) printf '[{"tag":"vless-rollback","protocol":"vless","listen":"127.0.0.1"}]' ;; *) printf 'null' ;; esac; }
+    _mutate_config() {
+        calls=$((calls+1))
+        local filter="${!#}"
+        local args=("${@:1:$#-1}")
+        if [ "$calls" -eq 1 ]; then
+            jq -n --argjson cfg '[{"tag":"vless-rollback","protocol":"vless","listen":"127.0.0.1"}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/vless-rollback-main" || return 1
+        elif [ "$calls" -eq 2 ]; then
+            jq -n --argjson cfg '[{"tag":"vless-rollback","protocol":"vless","listen":"127.0.0.1"}]' \
+                '{inbounds:$cfg}' | jq "${args[@]}" "$filter" > "$TMP/vless-rollback-config" || return 1
+        fi
+        return 0
+    }
+    _meta_update() { return 1; }
+    _update_listen_commit_locked "$tag" same :: edge.example '' >/dev/null 2>&1 && return 1
+    jq -e '.inbounds[0].listen == "::"' "$TMP/vless-rollback-main" >/dev/null || return 1
+    jq -e '.inbounds[0].listen == "127.0.0.1"' "$TMP/vless-rollback-config" >/dev/null
+)
+check 'non-SOCKS metadata failure still rolls back listen' non_socks_listen_rollback_probe
+
 # 旧 config 没有 settings.ip 时, 回滚必须删掉临时写入的 ip, 不能留下 null。
 socks_listen_rollback_missing_ip_probe() (
     local tag=socks-rollback-missing meta dir="$TMP/socks-rollback-missing" calls=0

@@ -5643,8 +5643,8 @@ _update_listen_commit_locked() {
     had_listen=$(jq -r '.[0] | has("listen")' <<< "$old_inbound")
     oldlisten=$(jq -c '.[0].listen' <<< "$old_inbound")
     # SOCKS UDP 策略随监听范围自动调整: 内网/回环 -> udp+ip, 公网 -> 关闭并删 ip。
-    local socks_policy="false" socks_udp="false" socks_ip="" old_socks_ip="" had_socks_ip="false"
-    local old_socks_udp="" had_socks_udp="false"
+    local socks_policy="false" socks_udp="false" socks_ip="" old_socks_ip="null" had_socks_ip="false"
+    local old_socks_udp="null" had_socks_udp="false"
     if [ "$(jq -r '.protocol // empty' "$meta" 2>/dev/null)" = "socks" ]; then
         socks_policy="true"
         read -r socks_udp socks_ip <<< "$(_socks_udp_default "$newlisten")"

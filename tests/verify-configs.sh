@@ -242,6 +242,35 @@ else
     ss=''
 fi
 
+# SOCKS 模板必须由真实核心校验: 默认回环 UDP 与公网关闭 UDP 都要可解析。
+socks_tpl="$repo/templates/socks.server.jsonc"
+R_PORT=18446
+R_TAG='config-test-socks'
+R_LISTEN=127.0.0.1
+R_USERNAME='socks-user'
+R_PASSWORD='socks-left&socks-right&%s'
+R_UDP=true
+R_IP_BLOCK=', "ip": "127.0.0.1"'
+if socks=$(_render_template "$socks_tpl") \
+   && printf '%s' "$socks" | jq -e '.settings.udp == true and .settings.ip == "127.0.0.1"
+       and .settings.users == [{"user":"socks-user","pass":"socks-left&socks-right&%s"}]' >/dev/null; then
+    check_rendered socks-udp-loopback "$socks"
+else
+    record FAIL 'socks-udp-loopback (rendered fields differ or render failed)'
+    socks=''
+fi
+
+R_LISTEN=0.0.0.0
+R_UDP=false
+R_IP_BLOCK=''
+R_TAG='config-test-socks-public'
+if socks=$(_render_template "$socks_tpl") \
+   && printf '%s' "$socks" | jq -e '.settings.udp == false and (.settings | has("ip") | not)' >/dev/null; then
+    check_rendered socks-public-no-udp "$socks"
+else
+    record FAIL 'socks-public-no-udp (rendered fields differ or render failed)'
+fi
+
 hy_tpl="$repo/templates/hysteria2.server.jsonc"
 R_PORT=18445
 R_TAG='config-test-hy2'
