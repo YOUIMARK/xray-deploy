@@ -136,8 +136,8 @@ _main_menu() {
         _tip "请在交互式终端中运行 xd(或为 stdin 连接一个 tty)"
         exit 1
     fi
-    # 启动链：reset → core → port → tag → adopt → env。
-    # reset/core 先分别恢复；任一失败阻塞 port 至 env，port/tag/adopt 失败停止后续。
+    # 启动链：reset → core → port → tag → adopt → id → tunnel 迁移 → env。
+    # reset/core 先分别恢复；任一失败阻塞 port 至 env，port/tag/adopt/id/tunnel 失败停止后续。
     RESET_RECOVERY_FAILED=0
     local reset_rc=0
     if ! declare -F _reset_config_recover >/dev/null 2>&1; then
@@ -197,6 +197,24 @@ _main_menu() {
         fi
     fi
     if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
+        if ! declare -F _auto_assign_node_ids >/dev/null 2>&1; then
+            STARTUP_MAINT_BLOCKED=1
+            _error "缺少节点 ID 回填助手, 已停止后续启动维护(fail-closed)"
+        elif ! _auto_assign_node_ids; then
+            STARTUP_MAINT_BLOCKED=1
+            _error "启动期节点 ID 回填失败: 已停止后续启动维护"
+        fi
+    fi
+    if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
+        if ! declare -F _auto_migrate_tunnel_tags >/dev/null 2>&1; then
+            STARTUP_MAINT_BLOCKED=1
+            _error "缺少 tunnel tag 迁移助手, 已停止后续启动维护(fail-closed)"
+        elif ! _auto_migrate_tunnel_tags; then
+            STARTUP_MAINT_BLOCKED=1
+            _error "启动期 tunnel tag 迁移失败: 已停止后续启动维护"
+        fi
+    fi
+    if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
         if ! declare -F _auto_ensure_config_env >/dev/null 2>&1; then
             STARTUP_MAINT_BLOCKED=1
             _error "缺少配置环境维护助手, 已停止后续启动维护(fail-closed)"
@@ -204,6 +222,10 @@ _main_menu() {
             STARTUP_MAINT_BLOCKED=1
             _error "配置环境维护失败, 已停止后续启动维护"
         fi
+        local drift_count
+        drift_count=$(_node_drift_count 2>/dev/null)
+        [[ "$drift_count" =~ ^[0-9]+$ ]] || drift_count=0
+        [ "$drift_count" -gt 0 ] && _warn "有 ${drift_count} 个托管节点与 config.json 不一致, 可用 [18] 协调托管节点"
     fi
     local choice
 
@@ -229,9 +251,10 @@ _main_menu() {
         echo -e "  ${CYAN}【配置与更新】${NC}"
         _menu_row 14 "检查配置"     15 "DNS 设置"
         _menu_row 16 "分流设置"     17 "脚本更新"
+        _menu_row 18 "协调托管节点"
         echo
         echo -e "  ${CYAN}【核心管理】${NC}"
-        _menu_row 18 "Xray 核心管理" 19 "卸载"
+        _menu_row 19 "Xray 核心管理" 20 "卸载"
         echo
         echo -e "  ${GREEN}[0]${NC} 退出"
         echo
@@ -257,12 +280,51 @@ _main_menu() {
             15) _dns_menu ;;
             16) _split_menu ;;
             17) _check_script_update ;;
-            18) _xray_core_menu ;;
-            19) _uninstall_menu ;;
+            18) _reconcile_nodes_menu ;;
+            19) _xray_core_menu ;;
+            20) _uninstall_menu ;;
             0) echo -e "${CYAN}再见${NC}"; exit 0 ;;
             *) _warn "无效选择"; _press_any_key ;;
         esac
     done
+}
+
+# [18] 协调托管节点: 列出元数据与 config.json 漂移的节点，确认后按当前配置回灌。
+_reconcile_nodes_menu() {
+    clear
+    local -a drift_tags=()
+    local f tag reasons id name i=1 ans
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        tag=$(basename "$f" .json)
+        reasons=$(_node_drift_reasons "$tag")
+        [ -n "$reasons" ] && drift_tags+=("$tag")
+    done
+    if [ ${#drift_tags[@]} -eq 0 ]; then
+        _success "所有托管节点与 config.json 一致, 无需协调"
+        _press_any_key
+        return
+    fi
+    echo
+    echo -e "  ${CYAN}【协调托管节点】${NC} 以下节点与 config.json 不一致:"
+    for tag in "${drift_tags[@]}"; do
+        id=$(jq -r '.id // "—"' "$NODES_DIR/${tag}.json" 2>/dev/null)
+        name=$(jq -r '.name // "—"' "$NODES_DIR/${tag}.json" 2>/dev/null)
+        echo -e "  ${GREEN}[${i}]${NC} ${id}  ${name}  (${tag})"
+        _node_drift_reasons "$tag" | sed 's/^/      - /'
+        i=$((i+1))
+    done
+    read -rp "  按当前配置回灌以上节点并重建分享链接? [y/N]: " ans || return
+    case "$ans" in
+        y|Y) ;;
+        *) _info "已取消, 未做任何修改"; _press_any_key; return ;;
+    esac
+    if _with_config_lock _reconcile_all_locked "${drift_tags[@]}"; then
+        _success "协调完成: 已按 config.json 回灌元数据"
+    else
+        _warn "部分节点未能协调, 见上方输出"
+    fi
+    _press_any_key
 }
 
 # 查看状态
@@ -1107,20 +1169,21 @@ _modify_node() {
     local count; count=$(_node_count)
     [ "$count" -eq 0 ] && { _warn "暂无节点"; _press_any_key; return; }
     echo; echo -e "  ${CYAN}【修改节点】${NC}"
-    printf "  %-3s %-20s %-30s %-6s %s\n" "#" "名称" "协议" "端口" "监听"
-    echo "  -------------------------------------------------------------------------------"
+    printf "  %-3s %-21s %-20s %-30s %-6s %s\n" "#" "ID" "名称" "协议" "端口" "监听"
+    echo "  -------------------------------------------------------------------------------------------"
     local f tags=() i=1
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
-        local tag name proto port listen
+        local tag name proto port listen node_id
         tag=$(basename "$f" .json)
         name=$(jq -r '.name // .tag // empty' "$f" 2>/dev/null)
         proto=$(jq -r '.protocol // empty' "$f" 2>/dev/null)
         port=$(jq -r '.port // "-"' "$f" 2>/dev/null)
         listen=$(jq -r '.listen // "::"' "$f" 2>/dev/null)
+        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
         tags+=("$tag")
-        printf "  ${GREEN}[%d]${NC} %s %-30s %-6s %s\n" \
-            "$i" "$(_menu_name_pad "${name:-$tag}")" "${proto:-?}" "${port:-?}" "${listen:-::}"
+        printf "  ${GREEN}[%d]${NC} %-21s %s %-30s %-6s %s\n" \
+            "$i" "${node_id}" "$(_menu_name_pad "${name:-$tag}")" "${proto:-?}" "${port:-?}" "${listen:-::}"
         i=$((i+1))
     done
     echo -e "  ${GREEN}[0]${NC} 返回"
@@ -1949,7 +2012,7 @@ _reality_domain_txn() {
 
 _reality_domain_txn_locked() {
     local tag="$1" meta="$2" new_sni="$3" pq_seed="$4" pq_verify="$5" allow_missing_tunnel="${6:-0}"
-    local meta_prev rmode tunnel_tag="" tunnel_port="" node_port="" new_tunnel_tag="" reality_target=""
+    local meta_prev rmode tunnel_tag="" tunnel_port="" reality_target=""
     if [ ! -s "$meta" ] || ! jq -e 'type == "object" and (.protocol == "vless-tcp-reality-vision" or .protocol == "vless-xhttp-reality")' \
         "$meta" >/dev/null 2>&1; then
         _error "Reality 元数据已变化或损坏, 拒绝提交: $meta"
@@ -1982,16 +2045,8 @@ _reality_domain_txn_locked() {
                 return 1
             fi
             tunnel_port=$(jq -r '.tunnel_port // empty' "$meta" 2>/dev/null) || tunnel_port=""
-            node_port=$(jq -r '.port // empty' "$meta" 2>/dev/null) || node_port=""
-            if [[ ! "$tunnel_port" =~ ^[0-9]+$ ]] || [[ ! "$node_port" =~ ^[0-9]+$ ]]; then
+            if [[ ! "$tunnel_port" =~ ^[0-9]+$ ]]; then
                 _error "Reality tunnel 端口元数据非法, 拒绝切换"
-                return 1
-            fi
-            new_tunnel_tag=$(_gen_tunnel_tag "$new_sni" "$tunnel_port" "$node_port") || new_tunnel_tag=""
-            [ -n "$new_tunnel_tag" ] || { _error "无法生成新 tunnel tag, 已取消域名切换"; return 1; }
-            if [ "$new_tunnel_tag" != "$tunnel_tag" ] && \
-               _config_jq -e --arg t "$new_tunnel_tag" '[.inbounds[]? | select(.tag == $t)] | length > 0' >/dev/null 2>&1; then
-                _error "新 tunnel tag 已被其他入站占用(${new_tunnel_tag}), 拒绝切换"
                 return 1
             fi
         fi
@@ -1999,55 +2054,39 @@ _reality_domain_txn_locked() {
     # config/metadata/verified restart 同锁，交互与 PQ 探测锁外，避免覆盖并发状态。
     if [ -n "$pq_seed" ]; then
         _mutate_config --arg t "$tag" --arg sni "$new_sni" --arg seed "$pq_seed" \
-             --arg tg "$tunnel_tag" --arg dom "$new_sni" --arg new_tg "$new_tunnel_tag" \
+             --arg tg "$tunnel_tag" --arg dom "$new_sni" \
              --arg newtgt "$reality_target" \
              '(.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings) |=
               (.serverNames = [$sni] | .mldsa65Seed = $seed
                | if $newtgt != "" then .target = $newtgt else . end)
               | if $tg != "" then
-                  (.inbounds[] | select(.tag == $tg) | .tag) = $new_tg
-                  | (.inbounds[] | select(.tag == $new_tg) | .settings) |=
-                      ((if has("rewriteAddress") then .rewriteAddress = $dom else . end)
-                       | (if has("address") then .address = $dom else . end))
+                  (.inbounds[] | select(.tag == $tg) | .settings.rewriteAddress) = $dom
                   | .routing.rules |= map(
-                      (if .inboundTag != null and (.inboundTag | type) == "array"
-                        then .inboundTag |= map(if . == $tg then $new_tg else . end)
-                        elif .inboundTag != null and (.inboundTag | type) == "string"
-                        then .inboundTag |= (split(",") | map(if . == $tg then $new_tg else . end) | join(","))
-                       else . end)
-                      | (.inboundTag | if type == "array" then . elif type == "string" then split(",") else [] end) as $tags
-                      | if ($tags | index($new_tg)) != null and .domain != null
+                      (.inboundTag | if type == "array" then . elif type == "string" then split(",") else [] end) as $tags
+                      | if ($tags | index($tg)) != null and .domain != null
                         then .domain = [$dom]
                         else . end)
                 else . end' || return 1
     else
         _mutate_config --arg t "$tag" --arg sni "$new_sni" \
-             --arg tg "$tunnel_tag" --arg dom "$new_sni" --arg new_tg "$new_tunnel_tag" \
+             --arg tg "$tunnel_tag" --arg dom "$new_sni" \
              --arg newtgt "$reality_target" \
              '(.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings) |=
               (.serverNames = [$sni] | del(.mldsa65Seed)
                | if $newtgt != "" then .target = $newtgt else . end)
               | if $tg != "" then
-                  (.inbounds[] | select(.tag == $tg) | .tag) = $new_tg
-                  | (.inbounds[] | select(.tag == $new_tg) | .settings) |=
-                      ((if has("rewriteAddress") then .rewriteAddress = $dom else . end)
-                       | (if has("address") then .address = $dom else . end))
+                  (.inbounds[] | select(.tag == $tg) | .settings.rewriteAddress) = $dom
                   | .routing.rules |= map(
-                      (if .inboundTag != null and (.inboundTag | type) == "array"
-                       then .inboundTag |= map(if . == $tg then $new_tg else . end)
-                        elif .inboundTag != null and (.inboundTag | type) == "string"
-                        then .inboundTag |= (split(",") | map(if . == $tg then $new_tg else . end) | join(","))
-                       else . end)
-                      | (.inboundTag | if type == "array" then . elif type == "string" then split(",") else [] end) as $tags
-                      | if ($tags | index($new_tg)) != null and .domain != null
+                      (.inboundTag | if type == "array" then . elif type == "string" then split(",") else [] end) as $tags
+                      | if ($tags | index($tg)) != null and .domain != null
                         then .domain = [$dom]
                         else . end)
                 else . end' || return 1
     fi
     # 同步元数据及 reality_mode，明确节点拓扑。
-    if [ -n "$new_tunnel_tag" ]; then
-        _meta_update "$meta" '.sni=$sni | .mldsa65_verify=$pqv | .tunnel_tag=$new_tg | .reality_mode=$rm' \
-            --arg sni "$new_sni" --arg pqv "$pq_verify" --arg new_tg "$new_tunnel_tag" --arg rm "$rmode" || {
+    if [ "$rmode" = "tunnel" ] && [ -n "$tunnel_tag" ]; then
+        _meta_update "$meta" '.sni=$sni | .mldsa65_verify=$pqv | .tunnel_tag=$tg | .reality_mode=$rm' \
+            --arg sni "$new_sni" --arg pqv "$pq_verify" --arg tg "$tunnel_tag" --arg rm "$rmode" || {
                 _reality_switch_rollback "$meta" "$meta_prev" && return 1 || return 2; }
     elif [ "$rmode" = "direct" ]; then
         _meta_update "$meta" '.sni=$sni | .mldsa65_verify=$pqv | del(.tunnel_tag) | del(.tunnel_port) | .reality_mode=$rm' \
@@ -2080,7 +2119,7 @@ _reality_domain_switch() {
     echo -e "  当前域名: ${CYAN}${cur_sni}${NC}"
     read -rp "  新伪装域名 (回车取消): " new_sni || return 1
     [ -z "$new_sni" ] && { _info "已取消"; _press_any_key; return 0; }
-    # SNI 同时组成 tunnel tag，先校验域名避免关联失效。
+    # 先校验域名，再探测 PQ 并提交；tunnel tag 与节点 ID 绑定，不再随 SNI 变化。
     if ! _validate_domain "$new_sni"; then
         _error "伪装域名格式非法(仅字母/数字/连字符, 点分段): $new_sni"
         _press_any_key; return 1

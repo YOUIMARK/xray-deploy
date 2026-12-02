@@ -208,12 +208,11 @@ fi
 R_PORT="$R_TUNNEL_PORT"
 R_TAG="$R_TUNNEL_TAG"
 if inbound=$(_render_template "$repo/templates/tunnel.server.jsonc") \
-   && assert_field "$inbound" '.settings.address' "$R_TARGET" \
    && assert_field "$inbound" '.settings.rewriteAddress' "$R_TARGET" \
-   && printf '%s' "$inbound" | jq -e '.settings | .port == 443 and .rewritePort == 443 and .network == "tcp" and .allowedNetwork == "tcp"' >/dev/null; then
-    check_rendered tunnel-dual-field-names "$inbound"
+   && printf '%s' "$inbound" | jq -e '.settings | .rewritePort == 443 and .allowedNetwork == "tcp" and (has("address") | not) and (has("port") | not) and (has("network") | not)' >/dev/null; then
+    check_rendered tunnel-new-fields-only "$inbound"
 else
-    record FAIL 'tunnel-dual-field-names (rendered old/new target fields differ)'
+    record FAIL 'tunnel-new-fields-only (rendered fields differ)'
 fi
 
 R_PORT=18443

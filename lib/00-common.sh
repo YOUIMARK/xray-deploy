@@ -431,21 +431,12 @@ _validate_json_text() {
 }
 
 # ---------------------------------------------------------------------------
-# Reality tunnel tag: Tunnel-<sni>-<tunnel_port>-<reality_port>; 截断 SNI 使总长 ≤200。
-# 关联由 metadata.tunnel_tag 与配置中的回环 target 核验。
-# 用法: tag=$(_gen_tunnel_tag <sni> <tunnel_port> <reality_port>)
+# Reality tunnel tag: reality-tunnel-node.<id>；与节点 ID 一一对应，
+# 改端口/伪装域名不再改名。关联由 metadata.tunnel_tag 与配置中的回环 target 核验。
+# 用法: tag=$(_reality_tunnel_tag <node_id>)
 # ---------------------------------------------------------------------------
-_gen_tunnel_tag() {
-    local sni="$1" tport="$2" nport="$3"
-    local suffix="-${tport}-${nport}"
-    local max=200
-    # 预算 = 200 - len("Tunnel-") - len(suffix)
-    local budget=$(( max - 7 - ${#suffix} ))
-    [ "$budget" -lt 8 ] && budget=8
-    if [ "${#sni}" -gt "$budget" ]; then
-        sni="${sni:0:$budget}"
-    fi
-    printf 'Tunnel-%s%s' "$sni" "$suffix"
+_reality_tunnel_tag() {
+    printf 'reality-tunnel-%s' "$1"
 }
 
 # ---------------------------------------------------------------------------

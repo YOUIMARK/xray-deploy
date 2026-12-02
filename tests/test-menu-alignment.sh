@@ -231,6 +231,9 @@ trap 'rm -rf "${TMP:?}"' EXIT
             _port_txn_recover() { return 0; }
             _auto_tag_tagless_inbounds() { return 0; }
             _auto_adopt_orphans() { return 0; }
+            _auto_assign_node_ids() { return 0; }
+            _auto_migrate_tunnel_tags() { return 0; }
+            _node_drift_count() { printf '0\n'; }
             _auto_ensure_config_env() { return 0; }
             _manage_xray() { printf '%s\n' "$*" >> "$TMP/service-calls"; return "$STOP_RC"; }
             _main_menu <<< $'9\n0'
@@ -262,6 +265,9 @@ trap 'rm -rf "${TMP:?}"' EXIT
             _port_txn_recover() { return 0; }
             _auto_tag_tagless_inbounds() { return 0; }
             _auto_adopt_orphans() { return 0; }
+            _auto_assign_node_ids() { return 0; }
+            _auto_migrate_tunnel_tags() { return 0; }
+            _node_drift_count() { printf '0\n'; }
             _auto_ensure_config_env() { return 0; }
             _cloudflared_menu() { printf 'cloudflared\n' >> "$TMP/protocol-calls"; }
             _warp_menu() { printf 'warp\n' >> "$TMP/protocol-calls"; }
@@ -276,6 +282,8 @@ trap 'rm -rf "${TMP:?}"' EXIT
                  grep -qxF "6|WARP 管理|7|cloudflared 管理" "$1" &&
                  grep -qxF "8|重启 Xray|9|停止 Xray" "$1" &&
                  grep -qxF "16|分流设置|17|脚本更新" "$1" &&
+                 grep -qxF "18|协调托管节点||" "$1" &&
+                 grep -qxF "19|Xray 核心管理|20|卸载" "$1" &&
                  test "$(cat "$2")" = warp' _ \
         "$TMP/menu-rows" "$TMP/protocol-calls"
     invoke_protocol_menu 7
@@ -475,40 +483,46 @@ mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$BACKUP_DIR" "$STATE_DIR" || exit 1
         _config_write_merged '{
             "inbounds": [
                 {"tag":"xd-reality-443","protocol":"vless","streamSettings":{"realitySettings":{"serverNames":["old.example.com"]}}},
-                {"tag":"Tunnel-old.example.com-8443-443","protocol":"tunnel","settings":{"address":"old.example.com"}}
+                {"tag":"reality-tunnel-node.a1b2c3d4e5f60718","protocol":"tunnel","settings":{"rewriteAddress":"old.example.com","rewritePort":443,"allowedNetwork":"tcp"}}
             ],
             "routing":{"rules":[
-                {"type":"field","inboundTag":["Tunnel-old.example.com-8443-443"],"domain":["old.example.com"],"outboundTag":"direct"},
-                {"type":"field","inboundTag":"Tunnel-old.example.com-8443-443","domain":["old.example.com"],"outboundTag":"block"},
-                {"type":"field","inboundTag":"other,Tunnel-old.example.com-8443-443","domain":["old.example.com"],"outboundTag":"direct"},
+                {"type":"field","inboundTag":["reality-tunnel-node.a1b2c3d4e5f60718"],"domain":["old.example.com"],"outboundTag":"direct"},
+                {"type":"field","inboundTag":"reality-tunnel-node.a1b2c3d4e5f60718","domain":["old.example.com"],"outboundTag":"block"},
+                {"type":"field","inboundTag":"other,reality-tunnel-node.a1b2c3d4e5f60718","domain":["old.example.com"],"outboundTag":"direct"},
                 {"type":"field","inboundTag":"Tunnel-old.example.com-8443","domain":["old.example.com"],"outboundTag":"direct"}
             ]}
         }' >/dev/null 2>&1 || return 1
         jq -n '{
             "protocol":"vless-tcp-reality-vision","reality_mode":"tunnel",
-            "tunnel_tag":"Tunnel-old.example.com-8443-443","tunnel_port":8443,"port":443,
+            "tunnel_tag":"reality-tunnel-node.a1b2c3d4e5f60718","tunnel_port":8443,"port":443,
             "sni":"old.example.com","share_link":"old-link"
         }' > "$NODES_DIR/xd-reality-443.json" || return 1
     }
     reality_domain_probe() {
         local pq_seed="${1:-}"
         _reality_node_mode() { printf 'tunnel'; }
-        _gen_tunnel_tag() { printf 'Tunnel-new.example.com-8443-443'; }
         _rebuild_reality_link() { printf 'new-link'; }
         _reality_domain_txn_locked xd-reality-443 "$NODES_DIR/xd-reality-443.json" \
             new.example.com "$pq_seed" '' 0 >/dev/null 2>&1
     }
-    routing_tags_updated() {
+    tunnel_settings_updated() {
         jq -e '
-            .routing.rules[0].inboundTag == ["Tunnel-new.example.com-8443-443"]
-            and .routing.rules[1].inboundTag == "Tunnel-new.example.com-8443-443"
-            and .routing.rules[2].inboundTag == "other,Tunnel-new.example.com-8443-443"
+            .inbounds[1].tag == "reality-tunnel-node.a1b2c3d4e5f60718"
+            and .inbounds[1].settings.rewriteAddress == "new.example.com"
+        ' "$CONFIG_DIR/07_inbounds.json"
+    }
+    routing_tags_kept() {
+        jq -e '
+            .routing.rules[0].inboundTag == ["reality-tunnel-node.a1b2c3d4e5f60718"]
+            and .routing.rules[1].inboundTag == "reality-tunnel-node.a1b2c3d4e5f60718"
+            and .routing.rules[2].inboundTag == "other,reality-tunnel-node.a1b2c3d4e5f60718"
             and .routing.rules[3].inboundTag == "Tunnel-old.example.com-8443"
         ' "$CONFIG_DIR/05_routing.json"
     }
     reality_domain_fixture
     reality_domain_probe
-    check 'Reality domain switch updates array, scalar and comma-list routing tags' routing_tags_updated
+    check 'Reality domain switch rewrites tunnel target to the new domain' tunnel_settings_updated
+    check 'Reality domain switch keeps tunnel tag and updates matching routing tags' routing_tags_kept
     check 'Reality domain switch updates only matching rule domains' jq -e '
         .routing.rules[0].domain == ["new.example.com"]
         and .routing.rules[1].domain == ["new.example.com"]
@@ -517,12 +531,12 @@ mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$BACKUP_DIR" "$STATE_DIR" || exit 1
     ' "$CONFIG_DIR/05_routing.json"
     reality_domain_fixture
     reality_domain_probe pq-seed
-    check 'Reality domain PQ switch updates array, scalar and comma-list routing tags' routing_tags_updated
+    check 'Reality domain PQ switch keeps tunnel tag and updates matching routing tags' routing_tags_kept
     reality_domain_fixture
-    check 'negative control: new routing tag assertions reject unchanged routing tags' jq -e '
-        ([.routing.rules[0].inboundTag == ["Tunnel-new.example.com-8443-443"],
-          .routing.rules[1].inboundTag == "Tunnel-new.example.com-8443-443",
-          .routing.rules[2].inboundTag == "other,Tunnel-new.example.com-8443-443"]
+    check 'negative control: domain assertions reject unchanged routing rules' jq -e '
+        ([.routing.rules[0].domain == ["new.example.com"],
+          .routing.rules[1].domain == ["new.example.com"],
+          .routing.rules[2].domain == ["new.example.com"]]
          | all) | not
     ' "$CONFIG_DIR/05_routing.json"
 
