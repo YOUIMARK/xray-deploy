@@ -1456,6 +1456,35 @@ reconcile_sni_conflict_probe() (
 )
 check 'reconcile refuses SNI that disagrees with tunnel rewriteAddress' reconcile_sni_conflict_probe
 
+# XHTTP Reality 的 path 与 Reality shortId 也必须进漂移检测并回灌, 否则分享链接永远落后于 config。
+reconcile_xhttp_path_shortid_probe() (
+    local d="$TMP/reconcile-xhttp" reasons link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/newpath"},
+           "realitySettings":{"serverNames":["site.example"],"shortIds":["newshort"],
+             "target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000007","tag":"xd-reality-xhttp-443","protocol":"vless-xhttp-reality",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PK","short_id":"oldshort",
+        "path":"/oldpath","link_addr":"edge.example","name":"RX-443","reality_mode":"direct",
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-xhttp-443.json" || return 1
+    reasons=$(_node_drift_reasons xd-reality-xhttp-443)
+    [[ "$reasons" == *"路径"* ]] || return 1
+    [[ "$reasons" == *"ShortID"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ -z "$(_node_drift_reasons xd-reality-xhttp-443)" ] || return 1
+    [ "$(jq -r '.short_id' "$NODES_DIR/xd-reality-xhttp-443.json")" = "newshort" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" == *"sid=newshort"* ]] || return 1
+    [[ "$link" == *"path=%2Fnewpath"* ]]
+)
+check 'reconcile syncs XHTTP path and Reality shortId' reconcile_xhttp_path_shortid_probe
+
 # 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
 tunnel_migration_missing_noop_probe() (
     local d="$TMP/tunnel-migration-noop"

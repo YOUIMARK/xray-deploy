@@ -2982,6 +2982,7 @@ _node_drift_reasons() {
     case "$cfg_proto" in
         vless-tcp-reality-vision|vless-xhttp-reality)
             _drift_cmp "$f" "$inb" '伪装域名' '.sni // ""' '.inb.streamSettings.realitySettings.serverNames[0] // ""'
+            _drift_cmp "$f" "$inb" 'ShortID' '.short_id // ""' '.inb.streamSettings.realitySettings.shortIds[0] // ""'
             rmode=$(_reality_node_mode "$tag")
             [ "$(jq -r '.reality_mode // ""' "$f" 2>/dev/null)" = "$rmode" ] || \
                 printf 'Reality模式不一致(元数据=%s / 配置=%s)\n' "$(jq -r '.reality_mode // "空"' "$f" 2>/dev/null)" "$rmode"
@@ -3018,6 +3019,12 @@ _node_drift_reasons() {
         vless-xhttp-cdn|vless-ws-cdn)
             _drift_cmp "$f" "$inb" '路径' '.path // ""' \
                 '(.inb.streamSettings.xhttpSettings.path // .inb.streamSettings.wsSettings.path // "")'
+            ;;
+    esac
+    # xhttp-reality 已命中上面的 Reality 分支, 同一个 case 里再写会被先匹配; 单独判断。
+    case "$cfg_proto" in
+        vless-xhttp-reality)
+            _drift_cmp "$f" "$inb" '路径' '.path // ""' '.inb.streamSettings.xhttpSettings.path // ""'
             ;;
     esac
     return 0
@@ -3068,6 +3075,7 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
         | .listen = (if (($inb.listen // "") == "") then "::" else $inb.listen end)
         | (if (($inb.settings.clients[0].id // "") == "") then . else .uuid = $inb.settings.clients[0].id end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
+        | (if (($inb.streamSettings.realitySettings.shortIds[0] // "") == "") then . else .short_id = $inb.streamSettings.realitySettings.shortIds[0] end)
         | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
         | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)
         | (if (($inb.settings.password // "") == "") then . else .password = $inb.settings.password end)
