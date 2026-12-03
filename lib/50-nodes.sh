@@ -3008,7 +3008,10 @@ _node_drift_reasons() {
             _drift_cmp "$f" "$inb" 'ShortID' '.short_id // ""' '.inb.streamSettings.realitySettings.shortIds[0] // ""'
             # 私钥换掉后旧公钥会让客户端连不上; 推导失败(核心不可用)时按未知处理, 不误报。
             priv=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
-            if _reality_public_from_private "$priv"; then
+            if [ -z "$priv" ]; then
+                # privateKey 是 Reality 必填项; 缺失时公钥无从校验, 必须显式报告。
+                printf '配置缺少 Reality privateKey\n'
+            elif _reality_public_from_private "$priv"; then
                 dpk=$REALITY_DERIVED_PK
                 mpk=$(jq -r '.public_key // ""' "$f" 2>/dev/null)
                 [ "$mpk" = "$dpk" ] || printf '公钥不一致(元数据=%s / 配置推导=%s)\n' "${mpk:-空}" "$dpk"
@@ -3101,14 +3104,16 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
             local _priv
             _priv=$(_config_jq -r --arg t "$tag" \
                 '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
-            if [ -n "$_priv" ]; then
-                # 私钥在但推导不出公钥时不能沿用旧公钥, 否则链接里的 pbk 必然对不上。
-                if ! _reality_public_from_private "$_priv"; then
-                    _warn "协调失败: 无法从 privateKey 推导公钥, 拒绝写回旧公钥($tag)"
-                    return 1
-                fi
-                dpk=$REALITY_DERIVED_PK
+            if [ -z "$_priv" ]; then
+                _warn "协调失败: config 缺少 Reality privateKey, 无法校验公钥($tag)"
+                return 1
             fi
+            # 私钥在但推导不出公钥时不能沿用旧公钥, 否则链接里的 pbk 必然对不上。
+            if ! _reality_public_from_private "$_priv"; then
+                _warn "协调失败: 无法从 privateKey 推导公钥, 拒绝写回旧公钥($tag)"
+                return 1
+            fi
+            dpk=$REALITY_DERIVED_PK
             ;;
     esac
     oldport=$(jq -r '.port // 0' "$f" 2>/dev/null)
