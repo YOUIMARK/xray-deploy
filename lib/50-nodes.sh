@@ -1907,11 +1907,9 @@ _reality_public_from_private() {
     [ -n "$priv" ] || return 1
     if [ -n "${_REALITY_PK_CACHE[$priv]+x}" ]; then
         pk=${_REALITY_PK_CACHE[$priv]}
-        [ -n "$pk" ] || return 1
         REALITY_DERIVED_PK="$pk"
         return 0
     fi
-    _REALITY_PK_CACHE[$priv]=""
     [ -n "$XRAY_BIN" ] && [ -x "$XRAY_BIN" ] || return 1
     out=$(XRAY_LOCATION_ASSET='' "$XRAY_BIN" x25519 -i "$priv" 2>/dev/null) || return 1
     # 26.x 输出标签是 "Password (PublicKey):"; 旧版是 "PublicKey:"。
@@ -3103,7 +3101,14 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
             local _priv
             _priv=$(_config_jq -r --arg t "$tag" \
                 '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
-            if _reality_public_from_private "$_priv"; then dpk=$REALITY_DERIVED_PK; fi
+            if [ -n "$_priv" ]; then
+                # 私钥在但推导不出公钥时不能沿用旧公钥, 否则链接里的 pbk 必然对不上。
+                if ! _reality_public_from_private "$_priv"; then
+                    _warn "协调失败: 无法从 privateKey 推导公钥, 拒绝写回旧公钥($tag)"
+                    return 1
+                fi
+                dpk=$REALITY_DERIVED_PK
+            fi
             ;;
     esac
     oldport=$(jq -r '.port // 0' "$f" 2>/dev/null)

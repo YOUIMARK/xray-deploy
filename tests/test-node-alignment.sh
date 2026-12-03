@@ -1524,6 +1524,46 @@ reconcile_reality_pubkey_probe() (
 )
 check 'reconcile re-derives Reality public key from privateKey' reconcile_reality_pubkey_probe
 
+# 推导失败不能被缓存: 修好核心后同一私钥必须能重新推导; 成功结果才缓存。
+reality_pubkey_retry_probe() (
+    local d="$TMP/pbk-retry"
+    mkdir -p "$d" || return 1
+    printf '#!/bin/bash\nprintf "PrivateKey: x\\nPassword (PublicKey): FAKE-PBK\\n"\n' > "$d/fake-xray" || return 1
+    chmod +x "$d/fake-xray" || return 1
+    XRAY_BIN="$d/nope"
+    _reality_public_from_private "PRIV-RETRY" && return 1
+    XRAY_BIN="$d/fake-xray"
+    _reality_public_from_private "PRIV-RETRY" || return 1
+    [ "$REALITY_DERIVED_PK" = "FAKE-PBK" ] || return 1
+    # 成功后应命中缓存, 即使核心路径已不可用
+    XRAY_BIN="$d/nope"
+    _reality_public_from_private "PRIV-RETRY" && [ "$REALITY_DERIVED_PK" = "FAKE-PBK" ]
+)
+check 'reality public key retries after a failed derivation' reality_pubkey_retry_probe
+
+# 私钥存在但推导失败时必须拒绝协调, 不能沿用旧公钥生成链接并报告成功。
+reconcile_pubkey_fail_probe() (
+    local d="$TMP/pbk-fail"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-X","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.000000000000000a","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"OLD","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    XRAY_BIN="$d/missing-xray"
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-vision-443.json")" = "OLD" ] || return 1
+    [ "$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")" = "vless://old" ]
+)
+check 'reconcile refuses when Reality public key cannot be derived' reconcile_pubkey_fail_probe
+
 # 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
 tunnel_migration_missing_noop_probe() (
     local d="$TMP/tunnel-migration-noop"
