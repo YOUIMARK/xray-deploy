@@ -3000,6 +3000,7 @@ _node_drift_reasons() {
     case "$cfg_proto" in
         vless-tcp-reality-vision|vless-xhttp-reality|vless-enc|vless-xhttp-cdn|vless-ws-cdn)
             _drift_cmp "$f" "$inb" 'UUID' '.uuid // ""' '.inb.settings.clients[0].id // ""'
+            _drift_cmp "$f" "$inb" 'flow' '.flow // ""' '.inb.settings.clients[0].flow // ""'
             ;;
     esac
     case "$cfg_proto" in
@@ -3126,6 +3127,7 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
         | .name = $n
         | .listen = (if (($inb.listen // "") == "") then "::" else $inb.listen end)
         | (if (($inb.settings.clients[0].id // "") == "") then . else .uuid = $inb.settings.clients[0].id end)
+        | (if (($proto | startswith("vless")) and ($inb.settings.clients[0] != null)) then .flow = ($inb.settings.clients[0].flow // "") else . end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
         | (if (($inb.streamSettings.realitySettings.shortIds[0] // "") == "") then . else .short_id = $inb.streamSettings.realitySettings.shortIds[0] end)
         | (if $dpk == "" then . else .public_key = $dpk end)

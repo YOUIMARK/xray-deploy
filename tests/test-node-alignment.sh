@@ -1489,6 +1489,43 @@ reconcile_xhttp_path_shortid_probe() (
 )
 check 'reconcile syncs XHTTP path and Reality shortId' reconcile_xhttp_path_shortid_probe
 
+# flow 会写进分享链接, 改 config 后必须能发现并回灌(含清空的情况)。
+reconcile_reality_flow_probe() (
+    local d="$TMP/reconcile-flow" link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1","flow":"xtls-rprx-vision"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-FLOW","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.000000000000000c","tag":"xd-reality-xhttp-443","protocol":"vless-xhttp-reality",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PBK-STUB","short_id":"ab",
+        "path":"/p","flow":"","link_addr":"edge.example","name":"RX-443","reality_mode":"direct",
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-xhttp-443.json" || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-443)" == *"flow"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ "$(jq -r '.flow' "$NODES_DIR/xd-reality-xhttp-443.json")" = "xtls-rprx-vision" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" == *"flow=xtls-rprx-vision"* ]] || return 1
+    # 反向: config 清空 flow 后协调必须把元数据里的旧 flow 也清掉
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-FLOW","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-443)" == *"flow"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ -z "$(jq -r '.flow' "$NODES_DIR/xd-reality-xhttp-443.json")" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" != *"flow="* ]]
+)
+check 'reconcile syncs Reality flow both ways' reconcile_reality_flow_probe
+
 # 换私钥后旧公钥必须被发现并回灌, 否则客户端 pbk 与服务端不匹配。
 reconcile_reality_pubkey_probe() (
     local d="$TMP/reconcile-pbk" link
