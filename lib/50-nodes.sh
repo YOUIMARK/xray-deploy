@@ -4460,7 +4460,7 @@ _hy2_sync_derived() {
 # Reality分享链接从metadata重建；pqv取客户端verify，不泄露seed。
 _rebuild_reality_link() {
     local meta="$1" new_sni="${2:-}"
-    local uuid host port proto sni pk sid pqv name path flow
+    local uuid host port proto sni pk sid sid_present pqv name path flow
     uuid=$(jq -r '.uuid // empty' "$meta")
     host=$(jq -r '.link_addr // empty' "$meta")
     port=$(jq -r '.port // empty' "$meta")
@@ -4469,12 +4469,13 @@ _rebuild_reality_link() {
     [ -n "$new_sni" ] && sni="$new_sni"
     pk=$(jq -r '.public_key // empty' "$meta")
     sid=$(jq -r '.short_id // empty' "$meta")
+    sid_present=$(jq -r 'has("short_id")' "$meta")
     pqv=$(jq -r '.mldsa65_verify // empty' "$meta")
     flow=$(jq -r '.flow // empty' "$meta")
     name=$(jq -r '.name // empty' "$meta")
     path=$(jq -r '.path // empty' "$meta")
     if [ -z "$uuid" ] || [ -z "$host" ] || [ -z "$port" ] || [ -z "$sni" ] \
-       || [ -z "$pk" ] || [ -z "$sid" ] || [ -z "$name" ]; then
+       || [ -z "$pk" ] || [ "$sid_present" != "true" ] || [ -z "$name" ]; then
         _error "节点元数据缺少必要字段(uuid/link_addr/port/sni/public_key/short_id/name), 无法重建分享链接: $meta"
         return 1
     fi
@@ -4663,7 +4664,7 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
             ;;
     esac
 
-    # Reality 公钥必须跟随 config 中的 privateKey; 推导失败时保留旧值并明确告警。
+    # Reality 公钥必须跟随 config 中的 privateKey; 无法推导时拒绝同步, 避免生成错误链接。
     case "$proto" in
         vless-tcp-reality-vision|vless-xhttp-reality)
             priv=$(_config_jq -r --arg t "$tag" \
@@ -4672,10 +4673,12 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
                 if _reality_public_from_private "$priv"; then
                     dpk=$REALITY_DERIVED_PK
                 else
-                    _warn "无法从 config privateKey 推导公钥, 保留旧公钥($tag)"
+                    _warn "无法从 config privateKey 推导公钥, 拒绝同步($tag)"
+                    return 1
                 fi
             else
-                _warn "config 缺少 Reality privateKey, 保留旧公钥($tag)"
+                _warn "config 缺少 Reality privateKey, 拒绝同步($tag)"
+                return 1
             fi
             ;;
     esac
@@ -4716,9 +4719,15 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
         | .name = $n
         | .listen = (if (($inb.listen // "") == "") then "::" else $inb.listen end)
         | (if (($inb.settings.clients[0].id // "") == "") then . else .uuid = $inb.settings.clients[0].id end)
-        | (if (($proto | startswith("vless")) and ($inb.settings.clients[0] != null)) then .flow = ($inb.settings.clients[0].flow // "") else . end)
+        | (if ($proto | startswith("vless")) then
+              (($inb.settings.clients[0].flow // "") as $clientFlow
+               | ($inb.settings.flow // "") as $defaultFlow
+               | .flow = (if $clientFlow != "" then $clientFlow else $defaultFlow end))
+           else . end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
-        | (if (($inb.streamSettings.realitySettings.shortIds[0] // "") == "") then . else .short_id = $inb.streamSettings.realitySettings.shortIds[0] end)
+        | (if (($inb.streamSettings.realitySettings.shortIds // []) | length) > 0
+           then .short_id = $inb.streamSettings.realitySettings.shortIds[0]
+           else . end)
         | (if $dpk == "" then . else .public_key = $dpk end)
         | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
         | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)

@@ -303,6 +303,14 @@ check 'xhttp reality rebuild keeps flow' contains "$link" '&flow=xtls-rprx-visio
 jq 'del(.flow)' "$TMP/reality-flow.json" > "$TMP/reality-no-flow.json"
 link=$(_rebuild_reality_link "$TMP/reality-no-flow.json") || link=""
 check 'xhttp reality rebuild omits empty flow' lacks "$link" 'flow='
+jq -n '{protocol:"vless-xhttp-reality",name:"rx-empty-sid",link_addr:"edge",port:443,uuid:"id",
+    sni:"site.example",public_key:"pk",short_id:"",path:"/p",flow:""}' > "$TMP/reality-empty-sid.json"
+link=$(_rebuild_reality_link "$TMP/reality-empty-sid.json") || link=""
+check 'reality rebuild accepts empty short id' contains "$link" '&sid='
+jq 'del(.short_id)' "$TMP/reality-empty-sid.json" > "$TMP/reality-no-sid.json"
+rc=0; out=$(_rebuild_reality_link "$TMP/reality-no-sid.json") || rc=$?
+check 'reality rebuild rejects missing short id' eq "$rc" 1
+check 'reality rebuild prints nothing when short id is missing' eq "$out" ""
 
 # 缺必填字段时重建必须失败: 调用方据此保留旧 share_link, 不能写出连不通的链接。
 jq -n '{protocol:"vless-ws-cdn",name:"cdn",link_addr:"edge.example",port:80,uuid:"id",host:"site.example",path:"/p"}' > "$TMP/cdn-full.json"
@@ -1219,7 +1227,7 @@ config_sync_links_probe() (
         {"tag":"ss","protocol":"shadowsocks","port":9443,"listen":"::",
          "settings":{"method":"aes-128-gcm","password":"newpw"}},
         {"tag":"cdn","protocol":"vless","port":443,"listen":"::",
-         "settings":{"clients":[{"id":"uuid-new"}],"decryption":"none"},
+         "settings":{"clients":[{"id":"uuid-new"}],"flow":"xtls-rprx-vision","decryption":"none"},
          "streamSettings":{"security":"none","network":"xhttp","xhttpSettings":{"path":"/new"}}},
         {"tag":"reality","protocol":"vless","port":8443,"listen":"::",
          "settings":{"clients":[{"id":"uuid-new"}]},
@@ -1232,9 +1240,11 @@ config_sync_links_probe() (
     jq -e '.port == 9443 and .name == "SS-9443" and .method == "aes-128-gcm" and .password == "newpw"' \
         "$NODES_DIR/ss.json" >/dev/null || return 1
     jq -e '.share_link | startswith("ss://") and contains(":9443#SS-9443")' "$NODES_DIR/ss.json" >/dev/null || return 1
-    jq -e '.port == 443 and .uuid == "uuid-new" and .path == "/new" and .host == "cdn.example"' \
+    jq -e '.port == 443 and .uuid == "uuid-new" and .path == "/new" and .host == "cdn.example"
+        and .flow == "xtls-rprx-vision"' \
         "$NODES_DIR/cdn.json" >/dev/null || return 1
-    jq -e '.share_link | contains("uuid-new") and contains("host=cdn.example") and contains("path=%2Fnew")' \
+    jq -e '.share_link | contains("uuid-new") and contains("host=cdn.example")
+        and contains("path=%2Fnew") and contains("flow=xtls-rprx-vision")' \
         "$NODES_DIR/cdn.json" >/dev/null || return 1
     jq -e '.port == 8443 and .uuid == "uuid-new" and .sni == "new.example"
         and .short_id == "cd" and .public_key == "PBK-NEW"' "$NODES_DIR/reality.json" >/dev/null || return 1
@@ -1271,6 +1281,56 @@ config_sync_reality_tunnel_probe() (
         "$NODES_DIR/reality.json" >/dev/null
 )
 check 'Reality tunnel association syncs from config' config_sync_reality_tunnel_probe
+
+config_sync_reality_pubkey_failure_probe() (
+    local d="$TMP/config-sync-pbk-fail" before out rc
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _reality_public_from_private() { return 1; }
+    _warn() { printf '%s\n' "$*"; }
+    jq -n '{id:"node.0000000000000007",tag:"reality",name:"R-443",protocol:"vless-tcp-reality-vision",
+        port:443,listen:"::",link_addr:"203.0.113.7",uuid:"uuid-old",sni:"old.example",
+        public_key:"PBK-OLD",short_id:"ab",reality_mode:"direct",share_link:"vless://old"}' \
+        > "$NODES_DIR/reality.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"reality","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-BAD","serverNames":["new.example"],
+             "shortIds":["cd"],"target":"new.example:443"}}}]}' || return 1
+    before=$(cat "$NODES_DIR/reality.json") || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [[ "$out" == *"privateKey"* ]] || return 1
+    [ "$(cat "$NODES_DIR/reality.json")" = "$before" ]
+)
+check 'config sync refuses when Reality public key cannot be derived' config_sync_reality_pubkey_failure_probe
+
+config_sync_empty_short_id_probe() (
+    local d="$TMP/config-sync-empty-sid"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK"; return 0; }
+    jq -n '{id:"node.000000000000000b",tag:"rx",name:"RX-443",protocol:"vless-xhttp-reality",port:443,
+        listen:"::",link_addr:"203.0.113.8",uuid:"uuid-old",sni:"old.example",public_key:"PBK-OLD",
+        short_id:"ab",path:"/old",flow:"",share_link:"vless://old"}' > "$NODES_DIR/rx.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"rx","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/new"},
+           "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
+             "shortIds":[""],"target":"new.example:443"}}}]}' || return 1
+    _sync_all_node_links_from_config || return 1
+    jq -e '.short_id == "" and .uuid == "uuid-new" and .sni == "new.example"
+        and (.share_link | contains("&sid=") and (contains("sid=ab") | not))' \
+        "$NODES_DIR/rx.json" >/dev/null
+)
+check 'config sync accepts an empty Reality short id' config_sync_empty_short_id_probe
 
 config_sync_hy2_probe() (
     local d="$TMP/config-sync-hy2" before
