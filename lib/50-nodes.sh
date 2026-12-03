@@ -3042,13 +3042,20 @@ RECONCILE_LINK_STALE=0
 
 _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接的节点
     local tag="$1"
-    local f="$NODES_DIR/${tag}.json" inb proto oldport newport newname tmpm newmeta newlink="" rmode ttag trc tport
-    inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)] | .[0]' 2>/dev/null) || \
+    local f="$NODES_DIR/${tag}.json" inb proto oldport newport newname tmpm newmeta newlink="" rmode ttag trc tport n
+    inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || \
         { _warn "协调失败: config 读取失败($tag)"; return 1; }
-    if [ -z "$inb" ] || [ "$inb" = "null" ]; then
+    n=$(jq 'length' <<< "$inb" 2>/dev/null) || n=0
+    if [ "$n" = "0" ]; then
         _warn "跳过: config 中已无该入站($tag)"
         return 1
     fi
+    # 重复 tag 时无法判断哪条才是权威; 按首条回灌会写错元数据且漂移永不收敛。
+    if [ "$n" != "1" ]; then
+        _warn "协调失败: config 中该 tag 的入站数=${n}, 拒绝按首条回灌($tag)"
+        return 1
+    fi
+    inb=$(jq -c '.[0]' <<< "$inb")
     proto=$(_detect_inbound_protocol "$tag")
     oldport=$(jq -r '.port // 0' "$f" 2>/dev/null)
     newport=$(jq -rn --argjson inb "$inb" '$inb.port // 0')
@@ -3080,7 +3087,23 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
                 _warn "协调失败: tunnel 关联歧义($tag)"
                 return 1
             fi
-            if [ "$rmode" = "tunnel" ] && [ -n "$ttag" ]; then
+            if [ "$rmode" = "tunnel" ]; then
+                # tunnel 模式下关联缺失说明配置已被改坏; 删字段会把关联永久抹掉, 必须保留原元数据。
+                if [ -z "$ttag" ]; then
+                    rm -f "$tmpm"
+                    _warn "协调失败: tunnel 关联缺失, 已保留原元数据($tag)"
+                    return 1
+                fi
+                # 协调不改 config, 两者不一致时无法收敛; 直接拒绝并让用户先修配置。
+                local tsni traddr
+                tsni=$(jq -r '.sni // ""' "$tmpm")
+                traddr=$(_config_jq -r --arg tg "$ttag" \
+                    '.inbounds[] | select((.tag // "") == $tg) | (.settings.rewriteAddress // .settings.address // "")' 2>/dev/null)
+                if [ "$tsni" != "$traddr" ]; then
+                    rm -f "$tmpm"
+                    _warn "协调失败: Reality 伪装域名与 tunnel rewriteAddress 不一致(元数据=${tsni:-空} / tunnel=${traddr:-空}), 请先修复 config($tag)"
+                    return 1
+                fi
                 tport=$(_config_jq -r --arg tg "$ttag" '.inbounds[] | select((.tag // "") == $tg) | .port // 0' 2>/dev/null)
                 jq --arg m "$rmode" --arg ttag "$ttag" --argjson tport "${tport:-0}" \
                     '.reality_mode = $m | . + {tunnel_tag:$ttag,tunnel_port:$tport}' "$tmpm" > "${tmpm}.2" \

@@ -1391,6 +1391,71 @@ reconcile_link_protocols_probe() (
 )
 check 'reconcile rebuilds protocol-specific links from config credentials' reconcile_link_protocols_probe
 
+# 重复 tag 时无法判断权威入站; 必须拒绝, 不能按首条回灌并报告成功。
+reconcile_duplicate_tag_probe() (
+    local d="$TMP/reconcile-dup" before
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"dup","protocol":"shadowsocks","port":8443,"listen":"::",
+         "settings":{"method":"aes-256-gcm","password":"pw-a"}},
+        {"tag":"dup","protocol":"shadowsocks","port":9443,"listen":"::",
+         "settings":{"method":"aes-128-gcm","password":"pw-b"}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000004","tag":"dup","protocol":"shadowsocks","port":8443,"listen":"::",
+        "method":"aes-256-gcm","password":"pw-a","link_addr":"edge.example","name":"DUP","share_link":"ss://old"}' \
+        > "$NODES_DIR/dup.json" || return 1
+    before=$(cat "$NODES_DIR/dup.json")
+    _reconcile_node_locked dup && return 1
+    [ "$(cat "$NODES_DIR/dup.json")" = "$before" ]
+)
+check 'reconcile refuses duplicate inbound tags' reconcile_duplicate_tag_probe
+
+# tunnel 关联已丢失时不能删 tunnel_tag/tunnel_port, 否则关联被永久抹掉且漂移看起来已消除。
+reconcile_tunnel_missing_probe() (
+    local d="$TMP/reconcile-tunnel-gone"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"serverNames":["site.example"],"target":"127.0.0.1:10443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000005","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"tunnel",
+        "tunnel_tag":"reality-tunnel-node.0000000000000005","tunnel_port":10443,
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "reality-tunnel-node.0000000000000005" ] || return 1
+    [ "$(jq -r '.tunnel_port' "$NODES_DIR/xd-reality-vision-443.json")" = "10443" ]
+)
+check 'reconcile keeps tunnel association when tunnel inbound is gone' reconcile_tunnel_missing_probe
+
+# 协调不改 config, SNI 与 tunnel rewriteAddress 不一致时无法收敛; 必须拒绝而不是报告成功。
+reconcile_sni_conflict_probe() (
+    local d="$TMP/reconcile-sni"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"serverNames":["a.example"],"target":"127.0.0.1:10443"}}},
+        {"tag":"reality-tunnel-node.0000000000000006","protocol":"tunnel","port":10443,"listen":"127.0.0.1",
+         "settings":{"allowedNetwork":"tcp","rewriteAddress":"b.example","rewritePort":443}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000006","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"b.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"tunnel",
+        "tunnel_tag":"reality-tunnel-node.0000000000000006","tunnel_port":10443,
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.sni' "$NODES_DIR/xd-reality-vision-443.json")" = "b.example" ]
+)
+check 'reconcile refuses SNI that disagrees with tunnel rewriteAddress' reconcile_sni_conflict_probe
+
 # 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
 tunnel_migration_missing_noop_probe() (
     local d="$TMP/tunnel-migration-noop"
