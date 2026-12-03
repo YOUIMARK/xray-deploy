@@ -231,9 +231,6 @@ trap 'rm -rf "${TMP:?}"' EXIT
             _port_txn_recover() { return 0; }
             _auto_tag_tagless_inbounds() { return 0; }
             _auto_adopt_orphans() { return 0; }
-            _auto_assign_node_ids() { return 0; }
-            _auto_migrate_tunnel_tags() { return 0; }
-            _node_drift_count() { printf '0\n'; }
             _auto_ensure_config_env() { return 0; }
             _manage_xray() { printf '%s\n' "$*" >> "$TMP/service-calls"; return "$STOP_RC"; }
             _main_menu <<< $'9\n0'
@@ -265,9 +262,6 @@ trap 'rm -rf "${TMP:?}"' EXIT
             _port_txn_recover() { return 0; }
             _auto_tag_tagless_inbounds() { return 0; }
             _auto_adopt_orphans() { return 0; }
-            _auto_assign_node_ids() { return 0; }
-            _auto_migrate_tunnel_tags() { return 0; }
-            _node_drift_count() { printf '0\n'; }
             _auto_ensure_config_env() { return 0; }
             _cloudflared_menu() { printf 'cloudflared\n' >> "$TMP/protocol-calls"; }
             _warp_menu() { printf 'warp\n' >> "$TMP/protocol-calls"; }
@@ -282,8 +276,8 @@ trap 'rm -rf "${TMP:?}"' EXIT
                  grep -qxF "6|WARP 管理|7|cloudflared 管理" "$1" &&
                  grep -qxF "8|重启 Xray|9|停止 Xray" "$1" &&
                  grep -qxF "16|分流设置|17|脚本更新" "$1" &&
-                 grep -qxF "18|协调托管节点||" "$1" &&
-                 grep -qxF "19|Xray 核心管理|20|卸载" "$1" &&
+                 grep -qxF "18|Xray 核心管理|19|卸载" "$1" &&
+                 ! grep -q "协调托管节点" "$1" &&
                  test "$(cat "$2")" = warp' _ \
         "$TMP/menu-rows" "$TMP/protocol-calls"
     invoke_protocol_menu 7
@@ -489,7 +483,7 @@ mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$BACKUP_DIR" "$STATE_DIR" || exit 1
                 {"type":"field","inboundTag":["reality-tunnel-node.a1b2c3d4e5f60718"],"domain":["old.example.com"],"outboundTag":"direct"},
                 {"type":"field","inboundTag":"reality-tunnel-node.a1b2c3d4e5f60718","domain":["old.example.com"],"outboundTag":"block"},
                 {"type":"field","inboundTag":"other,reality-tunnel-node.a1b2c3d4e5f60718","domain":["old.example.com"],"outboundTag":"direct"},
-                {"type":"field","inboundTag":"Tunnel-old.example.com-8443","domain":["old.example.com"],"outboundTag":"direct"}
+                {"type":"field","inboundTag":"unrelated-tunnel-tag","domain":["old.example.com"],"outboundTag":"direct"}
             ]}
         }' >/dev/null 2>&1 || return 1
         jq -n '{
@@ -516,7 +510,7 @@ mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$BACKUP_DIR" "$STATE_DIR" || exit 1
             .routing.rules[0].inboundTag == ["reality-tunnel-node.a1b2c3d4e5f60718"]
             and .routing.rules[1].inboundTag == "reality-tunnel-node.a1b2c3d4e5f60718"
             and .routing.rules[2].inboundTag == "other,reality-tunnel-node.a1b2c3d4e5f60718"
-            and .routing.rules[3].inboundTag == "Tunnel-old.example.com-8443"
+            and .routing.rules[3].inboundTag == "unrelated-tunnel-tag"
         ' "$CONFIG_DIR/05_routing.json"
     }
     reality_domain_fixture

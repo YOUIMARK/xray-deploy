@@ -136,8 +136,8 @@ _main_menu() {
         _tip "请在交互式终端中运行 xd(或为 stdin 连接一个 tty)"
         exit 1
     fi
-    # 启动链：reset → core → port → tag → adopt → id → tunnel 迁移 → env。
-    # reset/core 先分别恢复；任一失败阻塞 port 至 env，port/tag/adopt/id/tunnel 失败停止后续。
+    # 启动链：reset → core → port → tag → adopt → env。
+    # reset/core 先分别恢复；任一失败阻塞 port 至 env，port/tag/adopt 失败停止后续。
     RESET_RECOVERY_FAILED=0
     local reset_rc=0
     if ! declare -F _reset_config_recover >/dev/null 2>&1; then
@@ -197,24 +197,6 @@ _main_menu() {
         fi
     fi
     if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
-        if ! declare -F _auto_assign_node_ids >/dev/null 2>&1; then
-            STARTUP_MAINT_BLOCKED=1
-            _error "缺少节点 ID 回填助手, 已停止后续启动维护(fail-closed)"
-        elif ! _auto_assign_node_ids; then
-            STARTUP_MAINT_BLOCKED=1
-            _error "启动期节点 ID 回填失败: 已停止后续启动维护"
-        fi
-    fi
-    if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
-        if ! declare -F _auto_migrate_tunnel_tags >/dev/null 2>&1; then
-            STARTUP_MAINT_BLOCKED=1
-            _error "缺少 tunnel tag 迁移助手, 已停止后续启动维护(fail-closed)"
-        elif ! _auto_migrate_tunnel_tags; then
-            STARTUP_MAINT_BLOCKED=1
-            _error "启动期 tunnel tag 迁移失败: 已停止后续启动维护"
-        fi
-    fi
-    if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ]; then
         if ! declare -F _auto_ensure_config_env >/dev/null 2>&1; then
             STARTUP_MAINT_BLOCKED=1
             _error "缺少配置环境维护助手, 已停止后续启动维护(fail-closed)"
@@ -222,10 +204,6 @@ _main_menu() {
             STARTUP_MAINT_BLOCKED=1
             _error "配置环境维护失败, 已停止后续启动维护"
         fi
-        local drift_count
-        drift_count=$(_node_drift_count 2>/dev/null)
-        [[ "$drift_count" =~ ^[0-9]+$ ]] || drift_count=0
-        [ "$drift_count" -gt 0 ] && _warn "有 ${drift_count} 个托管节点与 config.json 不一致, 可用 [18] 协调托管节点"
     fi
     local choice
 
@@ -251,10 +229,9 @@ _main_menu() {
         echo -e "  ${CYAN}【配置与更新】${NC}"
         _menu_row 14 "检查配置"     15 "DNS 设置"
         _menu_row 16 "分流设置"     17 "脚本更新"
-        _menu_row 18 "协调托管节点"
         echo
         echo -e "  ${CYAN}【核心管理】${NC}"
-        _menu_row 19 "Xray 核心管理" 20 "卸载"
+        _menu_row 18 "Xray 核心管理" 19 "卸载"
         echo
         echo -e "  ${GREEN}[0]${NC} 退出"
         echo
@@ -280,51 +257,12 @@ _main_menu() {
             15) _dns_menu ;;
             16) _split_menu ;;
             17) _check_script_update ;;
-            18) _reconcile_nodes_menu ;;
-            19) _xray_core_menu ;;
-            20) _uninstall_menu ;;
+            18) _xray_core_menu ;;
+            19) _uninstall_menu ;;
             0) echo -e "${CYAN}再见${NC}"; exit 0 ;;
             *) _warn "无效选择"; _press_any_key ;;
         esac
     done
-}
-
-# [18] 协调托管节点: 列出元数据与 config.json 漂移的节点，确认后按当前配置回灌。
-_reconcile_nodes_menu() {
-    clear
-    local -a drift_tags=()
-    local f tag reasons id name i=1 ans
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        tag=$(basename "$f" .json)
-        reasons=$(_node_drift_reasons "$tag")
-        [ -n "$reasons" ] && drift_tags+=("$tag")
-    done
-    if [ ${#drift_tags[@]} -eq 0 ]; then
-        _success "所有托管节点与 config.json 一致, 无需协调"
-        _press_any_key
-        return
-    fi
-    echo
-    echo -e "  ${CYAN}【协调托管节点】${NC} 以下节点与 config.json 不一致:"
-    for tag in "${drift_tags[@]}"; do
-        id=$(jq -r '.id // "—"' "$NODES_DIR/${tag}.json" 2>/dev/null)
-        name=$(jq -r '.name // "—"' "$NODES_DIR/${tag}.json" 2>/dev/null)
-        echo -e "  ${GREEN}[${i}]${NC} ${id}  ${name}  (${tag})"
-        _node_drift_reasons "$tag" | sed 's/^/      - /'
-        i=$((i+1))
-    done
-    read -rp "  按当前配置回灌以上节点并重建分享链接? [y/N]: " ans || return
-    case "$ans" in
-        y|Y) ;;
-        *) _info "已取消, 未做任何修改"; _press_any_key; return ;;
-    esac
-    if _with_config_lock _reconcile_all_locked "${drift_tags[@]}"; then
-        _success "协调完成: 已按 config.json 回灌元数据"
-    else
-        _warn "部分节点未能协调, 见上方输出"
-    fi
-    _press_any_key
 }
 
 # 查看状态
