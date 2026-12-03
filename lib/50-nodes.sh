@@ -1770,7 +1770,7 @@ _gen_free_tunnel_port() {
 
 # 取入站 network(模板把 network 放在 settings 下; 兼容顶层写法), 缺失时输出空。
 _inbound_network() {
-    _config_jq -r --arg t "$1" '.inbounds[]? | select(.tag == $t) | (.settings.network // .network // "")' 2>/dev/null
+    _config_jq -r --arg t "$1" '.inbounds[]? | select(.tag == $t) | (.settings.network // "")' 2>/dev/null
 }
 
 # 检查端口是否已存在于配置
@@ -1828,7 +1828,7 @@ _xray_udp_port_ranges() {
             or ((.streamSettings.network // "") == "quic")
             or ((.protocol // "") == "socks" and ((.settings.udp // false) == true))
             or (((.protocol // "") == "dokodemo-door" or (.protocol // "") == "tunnel")
-                and (((.settings.allowedNetwork // .settings.network // "tcp") | tostring) | test("udp")))
+                and (((.settings.allowedNetwork // "tcp") | tostring) | test("udp")))
             or ((.protocol // "") == "shadowsocks"
                 and (((.settings.network // "tcp") | tostring) | test("udp")))
           )
@@ -1895,6 +1895,29 @@ _generate_reality_keys() {
         return 1
     fi
     _info "Reality 密钥已生成 (PrivateKey: ${REALITY_PRIVATE_KEY:0:8}...)"
+}
+
+# 从私钥推导公钥(x25519 -i); 成功时把结果写入 REALITY_DERIVED_PK, 失败返回 1。
+# 用全局输出而非 stdout: 调用点不在 $(...) 子 shell 里, 按私钥的缓存才能跨调用生效。
+declare -A _REALITY_PK_CACHE=()
+REALITY_DERIVED_PK=""
+_reality_public_from_private() {
+    local priv="$1" out pk
+    REALITY_DERIVED_PK=""
+    [ -n "$priv" ] || return 1
+    if [ -n "${_REALITY_PK_CACHE[$priv]+x}" ]; then
+        pk=${_REALITY_PK_CACHE[$priv]}
+        REALITY_DERIVED_PK="$pk"
+        return 0
+    fi
+    [ -n "$XRAY_BIN" ] && [ -x "$XRAY_BIN" ] || return 1
+    out=$(XRAY_LOCATION_ASSET='' "$XRAY_BIN" x25519 -i "$priv" 2>/dev/null) || return 1
+    # 26.x 输出标签是 "Password (PublicKey):"; 旧版是 "PublicKey:"。
+    pk=$(printf '%s\n' "$out" | awk -F': ' '/PublicKey/ {print $2}')
+    [ -n "$pk" ] || return 1
+    _REALITY_PK_CACHE[$priv]="$pk"
+    REALITY_DERIVED_PK="$pk"
+    return 0
 }
 
 # 模板占位符读取 R_* 全局并用 jq 输出合法JSON；未知占位符不应进入核心。
@@ -2062,11 +2085,24 @@ _commit_node_txn() {            # <tag> <inbound_json> <meta_json>
 }
 _commit_node_txn_locked() {
     local tag="$1" inbound="$2" meta_json="$3"
+    local node_id
+    node_id=$(jq -r '.id // empty' <<< "$meta_json" 2>/dev/null) || node_id=""
+    if [ -z "$node_id" ]; then
+        node_id=$(_new_node_id) || return 1
+        meta_json=$(jq --arg id "$node_id" '. + {id:$id}' <<< "$meta_json") || { _error "生成元数据失败"; return 1; }
+    fi
     # 锁内占用校验( 锁外的"端口空闲/名称唯一"都是 TOCTOU 检查 —— 并发会话可以
     # 在两次检查之间提交同名/同 tag 节点。这里在真正写入前再验一次, 冲突则整个事务拒绝。
     if [ -e "$NODES_DIR/${tag}.json" ] || \
        _config_jq -e --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)] | length > 0' >/dev/null 2>&1; then
         _error "节点 tag 已被占用(可能刚被其他会话创建), 已取消: ${tag}"
+        return 1
+    fi
+    local node_id
+    node_id=$(jq -r '.id // empty' <<< "$meta_json" 2>/dev/null) || node_id=""
+    [[ "$node_id" =~ ^node\.[0-9a-f]{16}$ ]] || { _error '节点 ID 缺失或非法, 已取消创建'; return 1; }
+    if _node_id_taken "$node_id"; then
+        _error "节点 ID 已被占用, 已取消创建: ${node_id}"
         return 1
     fi
     _node_meta_name_guard "$meta_json" || return 1
@@ -2478,6 +2514,28 @@ _known_tags() {
     done
 }
 
+# ---------------------------------------------------------------------------
+# 节点稳定 ID: node.<16hex>；与入站 tag 解耦，列表展示与 Reality 隧道 tag 都按它区分。
+# ---------------------------------------------------------------------------
+_node_id_taken() {   # <id>; 元数据 .id 或 config 入站 tag 已占用返回 0
+    local id="$1" f
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        [ "$(jq -r --arg id "$id" '.id // empty' "$f" 2>/dev/null)" = "$id" ] && return 0
+    done
+    _config_jq -e --arg id "$id" '[.inbounds[]? | select((.tag // "") == $id)] | length > 0' >/dev/null 2>&1
+}
+
+_new_node_id() {
+    local attempt hex
+    for attempt in 1 2 3 4 5; do
+        hex=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n') || { _error '生成节点 ID 失败'; return 1; }
+        _node_id_taken "node.${hex}" || { printf 'node.%s' "$hex"; return 0; }
+    done
+    _error '节点 ID 生成冲突, 请重试'
+    return 1
+}
+
 # 无tag入站补唯一tag；保留现有tag且一次性提交，避免关联定位漂移。
 _auto_tag_tagless_inbounds() {
     _config_present || return 0
@@ -2703,12 +2761,15 @@ _adopt_single_inbound_write() {
 
     local link="#${tag} (${suffix})"
     local meta_json
+    local node_id
+    node_id=$(_new_node_id) || { _warn "采纳失败: 生成节点 ID 失败($tag)"; return 1; }
     # direct metadata 不写 tunnel_tag；仅tunnel拓扑追加此键，防止空字段造成错误关联。
     meta_json=$(jq -n \
+        --arg id "$node_id" \
         --arg tag "$tag" --arg proto "$proto" \
         --argjson port "$port" --arg listen "$listen" \
         --arg uuid "$uuid" --arg sni "$sni" --arg link "$link" \
-        '{tag:$tag,name:$tag,protocol:$proto,port:$port,listen:$listen,uuid:$uuid,sni:$sni,link_addr:$listen,share_link:$link}') || {
+        '{id:$id,tag:$tag,name:$tag,protocol:$proto,port:$port,listen:$listen,uuid:$uuid,sni:$sni,link_addr:$listen,share_link:$link}') || {
         _warn "采纳失败: 元数据生成失败($tag)"
         return 1
     }
@@ -2779,6 +2840,399 @@ _auto_adopt_orphans_locked() {
     done
     [ "$adopted" -gt 0 ] && _info "已自动采纳 ${adopted} 个手动入站(分享链接需手动重建)"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# 启动期回填: 为缺合法 id 的元数据生成 node.<16hex>；只写 metadata，幂等不重启。
+# ---------------------------------------------------------------------------
+_auto_assign_node_ids() {
+    _with_config_lock _auto_assign_node_ids_locked
+}
+
+_auto_assign_node_ids_locked() {
+    if ! declare -F _txn_allow_config_write >/dev/null 2>&1 || ! _txn_allow_config_write; then
+        _error "配置事务闸门未通过, 已跳过节点 ID 回填"
+        return 1
+    fi
+    [ -d "$NODES_DIR" ] || return 0
+    local f id rc=0
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        if ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
+            _warn "节点元数据不可读, 跳过 ID 回填: $(basename "$f")"
+            continue
+        fi
+        id=$(jq -r '.id // empty' "$f" 2>/dev/null) || id=""
+        [[ "$id" =~ ^node\.[0-9a-f]{16}$ ]] && continue
+        id=$(_new_node_id) || { _warn "节点 ID 回填失败: $(basename "$f")"; rc=1; continue; }
+        if ! _meta_update "$f" '.id=$id' --arg id "$id"; then
+            _warn "节点 ID 回填失败: $(basename "$f")"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# 启动期迁移: 旧 Tunnel-<sni>-<tport>-<nport> tag 改为 reality-tunnel-node.<id>，
+# 同事务把 tunnel 入站的旧字段(network/address/port)按"旧值优先"提升为新字段后删除。
+# config 先行(_mutate_config 备份/校验/回滚)，成功后同锁内同步 metadata；幂等。
+# ---------------------------------------------------------------------------
+_auto_migrate_tunnel_tags() {
+    _with_config_lock _auto_migrate_tunnel_tags_locked
+}
+
+_auto_migrate_tunnel_tags_locked() {
+    local f tag id ttag want act old pairs='[]' legacy_fields=0 i rc=0
+    local -a mtag=() mold=() mnew=() mact=()
+    local -A tunnel_choice=() paired_old=()
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        tag=$(basename "$f" .json)
+        id=$(jq -r '.id // empty' "$f" 2>/dev/null) || id=""
+        [[ "$id" =~ ^node\.[0-9a-f]{16}$ ]] || continue
+        ttag=$(jq -r '.tunnel_tag // empty' "$f" 2>/dev/null) || continue
+        [ -n "$ttag" ] || continue
+        want=$(_reality_tunnel_tag "$id")
+        [ "$ttag" = "$want" ] && continue
+        if _config_jq -e --arg t "$ttag" '[.inbounds[]? | select((.tag // "") == $t)] | length == 1' >/dev/null 2>&1; then
+            act="rename"
+        elif _config_jq -e --arg t "$want" '[.inbounds[]? | select((.tag // "") == $t)] | length == 1' >/dev/null 2>&1; then
+            act="adopted"
+        else
+            act="missing"
+        fi
+        mtag+=("$tag"); mold+=("$ttag"); mnew+=("$want"); mact+=("$act")
+        old="${tunnel_choice[$ttag]:-}"
+        if [ -z "$old" ] || [[ "$want" < "$old" ]]; then
+            tunnel_choice["$ttag"]="$want"
+        fi
+    done
+    for i in "${!mtag[@]}"; do
+        old="${mold[$i]}"
+        mnew[$i]="${tunnel_choice[$old]}"
+    done
+    legacy_fields=$(_config_jq '[.inbounds[]? | select(.protocol == "tunnel" and ((.settings // {}) | has("network") or has("address") or has("port")))] | length' 2>/dev/null)
+    [[ "$legacy_fields" =~ ^[0-9]+$ ]] || legacy_fields=0
+    [ "${#mtag[@]}" -gt 0 ] || [ "$legacy_fields" -gt 0 ] || return 0
+    for i in "${!mact[@]}"; do
+        if [ "${mact[$i]}" = "rename" ] && ! _config_jq -e --arg t "${mnew[$i]}" \
+            '[.inbounds[]? | select((.tag // "") == $t)] | length == 0' >/dev/null 2>&1; then
+            _error "tunnel 迁移中止: 目标 tag 已被占用(${mnew[$i]})"
+            return 1
+        fi
+        old="${mold[$i]}"
+        if [ "${mact[$i]}" = "rename" ] && [ -z "${paired_old[$old]:-}" ]; then
+            paired_old["$old"]=1
+            pairs=$(jq -c --arg old "$old" --arg new "${mnew[$i]}" '. + [[$old,$new]]' <<< "$pairs")
+        fi
+        [ "${mact[$i]}" = "missing" ] && _warn "tunnel 关联失效(入站已不存在), 保留原记录交由 [18] 协调: ${mtag[$i]}"
+    done
+    local cfg_changed=0
+    [ "$legacy_fields" -gt 0 ] && cfg_changed=1
+    [ "$pairs" != "[]" ] && cfg_changed=1
+    if [ "$cfg_changed" = "1" ]; then
+        if ! _mutate_config --argjson pairs "$pairs" '
+            def _tnew($t): ($pairs | map(select(.[0] == $t) | .[1]) | first // $t);
+            .inbounds |= map(
+                if .protocol == "tunnel" then
+                    (.settings |= (
+                        (if has("address") and ((has("rewriteAddress") | not)) then . + {rewriteAddress: .address} else . end)
+                        | (if has("port") and ((has("rewritePort") | not)) then . + {rewritePort: .port} else . end)
+                        | (if has("network") and ((has("allowedNetwork") | not)) then . + {allowedNetwork: .network} else . end)
+                        | del(.network, .address, .port)
+                    ))
+                    | .tag = _tnew(.tag)
+                else . end)
+                      | if .routing.rules then
+                          .routing.rules |= map(
+                            if .inboundTag == null then .
+                            elif (.inboundTag | type) == "array" then .inboundTag |= map(_tnew(.))
+                            elif (.inboundTag | type) == "string" then .inboundTag |= (split(",") | map(_tnew(.)) | join(","))
+                            else . end)
+                        else . end'; then
+            _error "tunnel 迁移失败, config 未变更"
+            return 1
+        fi
+    fi
+    for i in "${!mact[@]}"; do
+        [ "${mact[$i]}" = "rename" ] || [ "${mact[$i]}" = "adopted" ] || continue
+        if ! _meta_update "$NODES_DIR/${mtag[$i]}.json" '.tunnel_tag=$t' --arg t "${mnew[$i]}"; then
+            _warn "tunnel 迁移 metadata 更新失败: ${mtag[$i]}"
+            rc=1
+        fi
+    done
+    [ "$cfg_changed" = "1" ] && _info "已迁移 Reality tunnel tag 为 reality-tunnel-node.<id> 命名"
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# 漂移检测: 元数据事实 vs config.json；输出原因行(空=一致)。只读，不加锁。
+# ---------------------------------------------------------------------------
+_drift_cmp() {   # <meta_file> <inbound_json> <label> <meta_expr> <inbound_expr>
+    local m v
+    m=$(jq -r "($4) // \"\"" "$1" 2>/dev/null)
+    v=$(printf '{"inb":%s}' "$2" | jq -r "(($5) // \"\")" 2>/dev/null)
+    [ "$m" = "$v" ] || printf '%s不一致(元数据=%s / 配置=%s)\n' "$3" "${m:-空}" "${v:-空}"
+}
+
+_node_drift_reasons() {
+    local tag="$1"
+    local f="$NODES_DIR/${tag}.json" inb n
+    local meta_proto cfg_proto rmode trc ttag mttag tport mtp priv dpk mpk
+    [ -f "$f" ] || { printf '元数据缺失\n'; return 0; }
+    if ! jq -e 'type == "object" and (.protocol | type == "string" and length > 0)' "$f" >/dev/null 2>&1; then
+        printf '元数据损坏或缺少 protocol\n'
+        return 0
+    fi
+    inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || { printf 'config 无法解析\n'; return 0; }
+    n=$(jq 'length' <<< "$inb" 2>/dev/null) || n=0
+    if [ "$n" != "1" ]; then
+        printf 'config 中该 tag 的入站数=%s\n' "$n"
+        return 0
+    fi
+    inb=$(jq -c '.[0]' <<< "$inb")
+    meta_proto=$(jq -r '.protocol // ""' "$f" 2>/dev/null)
+    cfg_proto=$(_detect_inbound_protocol "$tag")
+    [ "$meta_proto" = "$cfg_proto" ] || printf '协议不一致(元数据=%s / 配置=%s)\n' "${meta_proto:-空}" "$cfg_proto"
+    _drift_cmp "$f" "$inb" '端口' '.port' '.inb.port'
+    _drift_cmp "$f" "$inb" '监听' '(.listen // "::")' '(.inb.listen // "::")'
+    case "$cfg_proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality|vless-enc|vless-xhttp-cdn|vless-ws-cdn)
+            _drift_cmp "$f" "$inb" 'UUID' '.uuid // ""' '.inb.settings.clients[0].id // ""'
+            _drift_cmp "$f" "$inb" 'flow' '.flow // ""' '.inb.settings.clients[0].flow // ""'
+            ;;
+    esac
+    case "$cfg_proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            _drift_cmp "$f" "$inb" '伪装域名' '.sni // ""' '.inb.streamSettings.realitySettings.serverNames[0] // ""'
+            _drift_cmp "$f" "$inb" 'ShortID' '.short_id // ""' '.inb.streamSettings.realitySettings.shortIds[0] // ""'
+            # 私钥换掉后旧公钥会让客户端连不上; 推导失败(核心不可用)时按未知处理, 不误报。
+            priv=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
+            if [ -z "$priv" ]; then
+                # privateKey 是 Reality 必填项; 缺失时公钥无从校验, 必须显式报告。
+                printf '配置缺少 Reality privateKey\n'
+            elif _reality_public_from_private "$priv"; then
+                dpk=$REALITY_DERIVED_PK
+                mpk=$(jq -r '.public_key // ""' "$f" 2>/dev/null)
+                [ "$mpk" = "$dpk" ] || printf '公钥不一致(元数据=%s / 配置推导=%s)\n' "${mpk:-空}" "$dpk"
+            fi
+            rmode=$(_reality_node_mode "$tag")
+            [ "$(jq -r '.reality_mode // ""' "$f" 2>/dev/null)" = "$rmode" ] || \
+                printf 'Reality模式不一致(元数据=%s / 配置=%s)\n' "$(jq -r '.reality_mode // "空"' "$f" 2>/dev/null)" "$rmode"
+            if [ "$rmode" = "tunnel" ]; then
+                ttag=$(_find_reality_tunnel_tag "$tag"); trc=$?
+                mttag=$(jq -r '.tunnel_tag // ""' "$f" 2>/dev/null)
+                if [ "$trc" = "2" ]; then
+                    printf 'tunnel关联歧义(多个 tunnel 命中同端口)\n'
+                elif [ "$mttag" != "$ttag" ]; then
+                    printf 'tunnel关联不一致(元数据=%s / 配置=%s)\n' "${mttag:-空}" "${ttag:-空}"
+                elif [ -n "$ttag" ]; then
+                    tport=$(_config_jq -r --arg tg "$ttag" '.inbounds[] | select((.tag // "") == $tg) | .port // 0' 2>/dev/null)
+                    mtp=$(jq -r '.tunnel_port // 0' "$f" 2>/dev/null)
+                    [ "$mtp" = "$tport" ] || printf 'tunnel端口不一致(元数据=%s / 配置=%s)\n' "$mtp" "$tport"
+                    local tdom mtdom
+                    tdom=$(_config_jq -r --arg tg "$ttag" \
+                        '.inbounds[] | select((.tag // "") == $tg) | (.settings.rewriteAddress // .settings.address // "")' 2>/dev/null)
+                    mtdom=$(jq -r '.sni // ""' "$f" 2>/dev/null)
+                    [ "$mtdom" = "$tdom" ] || printf 'tunnel伪装域不一致(元数据=%s / 配置=%s)\n' "${mtdom:-空}" "${tdom:-空}"
+                fi
+            fi
+            ;;
+        hysteria2)
+            _drift_cmp "$f" "$inb" '认证密码' '.auth // ""' '.inb.settings.clients[0].auth // ""'
+            ;;
+        shadowsocks)
+            _drift_cmp "$f" "$inb" '加密方法' '.method // ""' '.inb.settings.method // ""'
+            _drift_cmp "$f" "$inb" '密码' '.password // ""' '.inb.settings.password // ""'
+            ;;
+        socks)
+            _drift_cmp "$f" "$inb" '用户名' '.username // ""' '.inb.settings.users[0].user // ""'
+            _drift_cmp "$f" "$inb" '密码' '.password // ""' '.inb.settings.users[0].pass // ""'
+            ;;
+        vless-xhttp-cdn|vless-ws-cdn)
+            _drift_cmp "$f" "$inb" '路径' '.path // ""' \
+                '(.inb.streamSettings.xhttpSettings.path // .inb.streamSettings.wsSettings.path // "")'
+            ;;
+    esac
+    # xhttp-reality 已命中上面的 Reality 分支, 同一个 case 里再写会被先匹配; 单独判断。
+    case "$cfg_proto" in
+        vless-xhttp-reality)
+            _drift_cmp "$f" "$inb" '路径' '.path // ""' '.inb.streamSettings.xhttpSettings.path // ""'
+            ;;
+    esac
+    return 0
+}
+
+_node_drift_count() {
+    local f tag count=0
+    [ -d "$NODES_DIR" ] || { printf '0'; return 0; }
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        tag=$(basename "$f" .json)
+        [ -n "$(_node_drift_reasons "$tag")" ] && count=$((count+1))
+    done
+    printf '%s' "$count"
+}
+
+# ---------------------------------------------------------------------------
+# [18] 协调托管节点: 按当前 config.json 回灌元数据事实并重建分享链接。
+# 只写元数据，不改 config、不重启；入站已消失的节点只报告。
+# ---------------------------------------------------------------------------
+RECONCILE_LINK_STALE=0
+
+_reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接的节点
+    local tag="$1"
+    local f="$NODES_DIR/${tag}.json" inb proto oldport newport newname tmpm newmeta newlink="" rmode ttag trc tport n
+    inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || \
+        { _warn "协调失败: config 读取失败($tag)"; return 1; }
+    n=$(jq 'length' <<< "$inb" 2>/dev/null) || n=0
+    if [ "$n" = "0" ]; then
+        _warn "跳过: config 中已无该入站($tag)"
+        return 1
+    fi
+    # 重复 tag 时无法判断哪条才是权威; 按首条回灌会写错元数据且漂移永不收敛。
+    if [ "$n" != "1" ]; then
+        _warn "协调失败: config 中该 tag 的入站数=${n}, 拒绝按首条回灌($tag)"
+        return 1
+    fi
+    inb=$(jq -c '.[0]' <<< "$inb")
+    proto=$(_detect_inbound_protocol "$tag")
+    # 私钥被换过时元数据里的公钥已失效; 能从 config 推导就用新值回灌。
+    local dpk=""
+    case "$proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            local _priv
+            _priv=$(_config_jq -r --arg t "$tag" \
+                '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
+            if [ -z "$_priv" ]; then
+                _warn "协调失败: config 缺少 Reality privateKey, 无法校验公钥($tag)"
+                return 1
+            fi
+            # 私钥在但推导不出公钥时不能沿用旧公钥, 否则链接里的 pbk 必然对不上。
+            if ! _reality_public_from_private "$_priv"; then
+                _warn "协调失败: 无法从 privateKey 推导公钥, 拒绝写回旧公钥($tag)"
+                return 1
+            fi
+            dpk=$REALITY_DERIVED_PK
+            ;;
+    esac
+    oldport=$(jq -r '.port // 0' "$f" 2>/dev/null)
+    newport=$(jq -rn --argjson inb "$inb" '$inb.port // 0')
+    newname=$(_rename_node_with_port "$(jq -r '.name // empty' "$f")" "$oldport" "$newport")
+    tmpm=$(mktemp "${f}.reconcile.XXXXXX") || { _warn "协调失败: 临时文件创建失败($tag)"; return 1; }
+    if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" --arg dpk "$dpk" '
+        .protocol = $proto
+        | .port = $p
+        | .name = $n
+        | .listen = (if (($inb.listen // "") == "") then "::" else $inb.listen end)
+        | (if (($inb.settings.clients[0].id // "") == "") then . else .uuid = $inb.settings.clients[0].id end)
+        | (if (($proto | startswith("vless")) and ($inb.settings.clients[0] != null)) then .flow = ($inb.settings.clients[0].flow // "") else . end)
+        | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
+        | (if (($inb.streamSettings.realitySettings.shortIds[0] // "") == "") then . else .short_id = $inb.streamSettings.realitySettings.shortIds[0] end)
+        | (if $dpk == "" then . else .public_key = $dpk end)
+        | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
+        | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)
+        | (if (($inb.settings.password // "") == "") then . else .password = $inb.settings.password end)
+        | (if (($inb.settings.users[0].user // "") == "") then . else .username = $inb.settings.users[0].user | .password = $inb.settings.users[0].pass | .auth = $inb.settings.users[0].user end)
+        | (if (($inb.streamSettings.xhttpSettings.path // $inb.streamSettings.wsSettings.path // "") == "") then . else .path = ($inb.streamSettings.xhttpSettings.path // $inb.streamSettings.wsSettings.path) end)
+    ' "$f" > "$tmpm"; then
+        rm -f "$tmpm"
+        _warn "协调失败: 生成元数据失败($tag)"
+        return 1
+    fi
+    case "$proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            rmode=$(_reality_node_mode "$tag")
+            ttag=$(_find_reality_tunnel_tag "$tag"); trc=$?
+            if [ "$trc" = "2" ]; then
+                rm -f "$tmpm"
+                _warn "协调失败: tunnel 关联歧义($tag)"
+                return 1
+            fi
+            if [ "$rmode" = "tunnel" ]; then
+                # tunnel 模式下关联缺失说明配置已被改坏; 删字段会把关联永久抹掉, 必须保留原元数据。
+                if [ -z "$ttag" ]; then
+                    rm -f "$tmpm"
+                    _warn "协调失败: tunnel 关联缺失, 已保留原元数据($tag)"
+                    return 1
+                fi
+                # 协调不改 config, 两者不一致时无法收敛; 直接拒绝并让用户先修配置。
+                local tsni traddr
+                tsni=$(jq -r '.sni // ""' "$tmpm")
+                traddr=$(_config_jq -r --arg tg "$ttag" \
+                    '.inbounds[] | select((.tag // "") == $tg) | (.settings.rewriteAddress // .settings.address // "")' 2>/dev/null)
+                if [ "$tsni" != "$traddr" ]; then
+                    rm -f "$tmpm"
+                    _warn "协调失败: Reality 伪装域名与 tunnel rewriteAddress 不一致(元数据=${tsni:-空} / tunnel=${traddr:-空}), 请先修复 config($tag)"
+                    return 1
+                fi
+                tport=$(_config_jq -r --arg tg "$ttag" '.inbounds[] | select((.tag // "") == $tg) | .port // 0' 2>/dev/null)
+                jq --arg m "$rmode" --arg ttag "$ttag" --argjson tport "${tport:-0}" \
+                    '.reality_mode = $m | . + {tunnel_tag:$ttag,tunnel_port:$tport}' "$tmpm" > "${tmpm}.2" \
+                    && mv -f "${tmpm}.2" "$tmpm" || { rm -f "$tmpm" "${tmpm}.2"; _warn "协调失败: 生成元数据失败($tag)"; return 1; }
+            else
+                jq --arg m "$rmode" '.reality_mode = $m | del(.tunnel_tag,.tunnel_port)' "$tmpm" > "${tmpm}.2" \
+                    && mv -f "${tmpm}.2" "$tmpm" || { rm -f "$tmpm" "${tmpm}.2"; _warn "协调失败: 生成元数据失败($tag)"; return 1; }
+            fi
+            ;;
+    esac
+    local link_ok=1
+    if [ "$proto" = "hysteria2" ]; then
+        newmeta=$(_hy2_gen_newmeta "$tmpm" "$(cat "$tmpm")") || { newmeta=$(cat "$tmpm" 2>/dev/null); link_ok=0; }
+    else
+        newlink=$(_rebuild_link_for_meta "$tmpm" "$proto" "$oldport" "$newport") || newlink=""
+        if [ -n "$newlink" ]; then
+            newmeta=$(jq --arg l "$newlink" '.share_link=$l' "$tmpm") || newmeta=""
+        else
+            newmeta=$(cat "$tmpm" 2>/dev/null)
+        fi
+        [ -n "$newlink" ] || link_ok=0
+    fi
+    rm -f "$tmpm"
+    [ -n "$newmeta" ] || { _warn "协调失败: 元数据生成失败($tag)"; return 1; }
+    if ! _save_node_meta "$tag" "$newmeta"; then
+        _warn "协调失败: 元数据写入失败($tag)"
+        return 1
+    fi
+    if [ "$link_ok" = "1" ]; then
+        _info "已按 config 回灌: $tag"
+    else
+        RECONCILE_LINK_STALE=$((RECONCILE_LINK_STALE+1))
+        _warn "已按 config 回灌, 但分享链接未重建(字段缺失), 已保留原链接: $tag"
+    fi
+    return 0
+}
+
+_reconcile_all_locked() {
+    local -a tags=("$@")
+    local tag reasons ok=0 skipped=0 fail=0
+    if ! declare -F _txn_allow_config_write >/dev/null 2>&1 || ! _txn_allow_config_write; then
+        _error "配置事务闸门未通过, 已拒绝协调写入"
+        return 1
+    fi
+    [ ${#tags[@]} -gt 0 ] || return 0
+    RECONCILE_LINK_STALE=0
+    for tag in "${tags[@]}"; do
+        reasons=$(_node_drift_reasons "$tag")
+        if [ -z "$reasons" ]; then
+            _info "跳过(已一致): $tag"
+            continue
+        fi
+        if [[ "$reasons" == *"config 中该 tag 的入站数=0"* ]]; then
+            _warn "跳过(入站已消失, 不处理): $tag"
+            skipped=$((skipped+1))
+            continue
+        fi
+        if _reconcile_node_locked "$tag"; then
+            ok=$((ok+1))
+        else
+            fail=$((fail+1))
+        fi
+    done
+    _info "已回灌 ${ok} 个 / 跳过 ${skipped} 个 / 链接未重建 ${RECONCILE_LINK_STALE} 个"
+    [ "$fail" -gt 0 ] && _warn "协调失败 ${fail} 个"
+    [ "$fail" -eq 0 ]
 }
 
 # ---------------------------------------------------------------------------
@@ -3001,10 +3455,11 @@ _add_reality_node() {   # <tcp|xhttp>
     local tunnel_tag=""
     local listen="::"
     local reality_json
+    local node_id
+    node_id=$(_new_node_id) || return 1
 
     if [ "$mode" = "tunnel" ]; then
-        # tag 长度封顶(见 _gen_tunnel_tag), 避免最长合法 SNI 拼出 270+ 字符的 tag
-        tunnel_tag=$(_gen_tunnel_tag "$sni" "$tunnel_port" "$port")
+        tunnel_tag=$(_reality_tunnel_tag "$node_id")
         # 渲染 tunnel inbound
         R_LISTEN="127.0.0.1" R_PORT="$tunnel_port" R_TAG="$tunnel_tag" R_TARGET="$sni"
         local tunnel_json
@@ -3047,11 +3502,12 @@ _add_reality_node() {   # <tcp|xhttp>
     # reality_mode 是模式的权威标记(见 _reality_node_mode); 直连节点不写 tunnel_tag/tunnel_port
     local meta_json meta_filter
     if [ "$wire" = "xhttp" ]; then
-        meta_filter='{tag:$tag,name:$name,protocol:$proto,reality_mode:$mode,port:$port,listen:$listen,link_addr:$addr,uuid:$uuid,sni:$sni,public_key:$pk,short_id:$sid,path:$path,flow:$flow,mldsa65_verify:$pqv,share_link:$link}'
+        meta_filter='{id:$id,tag:$tag,name:$name,protocol:$proto,reality_mode:$mode,port:$port,listen:$listen,link_addr:$addr,uuid:$uuid,sni:$sni,public_key:$pk,short_id:$sid,path:$path,flow:$flow,mldsa65_verify:$pqv,share_link:$link}'
     else
-        meta_filter='{tag:$tag,name:$name,protocol:$proto,reality_mode:$mode,port:$port,listen:$listen,link_addr:$addr,uuid:$uuid,sni:$sni,public_key:$pk,short_id:$sid,mldsa65_verify:$pqv,share_link:$link}'
+        meta_filter='{id:$id,tag:$tag,name:$name,protocol:$proto,reality_mode:$mode,port:$port,listen:$listen,link_addr:$addr,uuid:$uuid,sni:$sni,public_key:$pk,short_id:$sid,mldsa65_verify:$pqv,share_link:$link}'
     fi
     meta_json=$(jq -n \
+        --arg id "$node_id" \
         --arg tag "$tag" --arg name "$name" --arg proto "$tpl_prefix" \
         --arg mode "$mode" \
         --argjson port "$port" --arg listen "$listen" --arg addr "$addr" \
@@ -4557,12 +5013,12 @@ _view_nodes() {
         _press_any_key; return
     fi
     echo
-    printf "  %-3s %-20s %-26s %-8s %-7s %-10s %-16s %-18s\n" "#" "名称" "协议" "模式" "端口" "认证" "监听" "链接地址"
-    echo "  ----------------------------------------------------------------------------------------------------------"
+    printf "  %-3s %-21s %-20s %-26s %-8s %-7s %-8s %-10s %-16s %-18s\n" "#" "ID" "名称" "协议" "模式" "端口" "状态" "认证" "监听" "链接地址"
+    echo "  ----------------------------------------------------------------------------------------------------------------------------"
     local i=1
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
-        local name proto port auth listen addr tag rmode
+        local name proto port auth listen addr tag rmode node_id status
         tag=$(basename "$f" .json)
         name=$(jq -r '.name' "$f" 2>/dev/null)
         proto=$(jq -r '.protocol' "$f" 2>/dev/null)
@@ -4570,6 +5026,7 @@ _view_nodes() {
         auth=$(jq -r '.auth // "—"' "$f" 2>/dev/null)
         listen=$(jq -r '.listen' "$f" 2>/dev/null)
         addr=$(jq -r '.link_addr' "$f" 2>/dev/null)
+        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
         # 列表区分direct/tunnel；避免协议键相同导致部署模式不可见。
         rmode="——"
         case "$proto" in
@@ -4581,7 +5038,9 @@ _view_nodes() {
                 fi
                 ;;
         esac
-        printf "  %-3s %-20s %-26s %-8s %-7s %-10s %-16s %-18s\n" "[$i]" "${name}" "${proto}" "${rmode}" "${port}" "${auth}" "${listen}" "${addr}"
+        status="-"
+        [ -n "$(_node_drift_reasons "$tag")" ] && status="待协调"
+        printf "  %-3s %-21s %-20s %-26s %-8s %-7s %-8s %-10s %-16s %-18s\n" "[$i]" "${node_id}" "${name}" "${proto}" "${rmode}" "${port}" "${status}" "${auth}" "${listen}" "${addr}"
         i=$((i+1))
     done
     echo
@@ -4640,10 +5099,11 @@ _delete_node() {
     local tags=() i=1
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
-        local tag name
+        local tag name node_id
         tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
+        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
         tags+=("$tag")
-        printf "  ${GREEN}[%d]${NC} %s\n" "$i" "$name"
+        printf "  ${GREEN}[%d]${NC} %-21s %s\n" "$i" "${node_id}" "$name"
         i=$((i+1))
     done
     echo -e "  ${RED}[a]${NC} ${RED}全部删除${NC} | 多选: 逗号分隔(如1,3)"
@@ -4954,53 +5414,13 @@ _reality_port_txn_locked() {
 
     # 主 tag 前缀(xd-reality-vision / xd-reality-xhttp) + 新端口
     local new_tag="${tag%-*}-${newport}"
-    # 单节点沿用端口后缀；共享 tunnel 保持 tag，避免其它节点 metadata 引用失效。
-    local new_tunnel_tag="" targets target host shared_tunnel=0
+    # tunnel tag 与节点 ID 绑定, 改端口不再改名; tunnel_port 仍以 config 为准回填。
     if [ -n "$tunnel_tag" ]; then
         tunnel_port=$(_config_jq -er --arg tg "$tunnel_tag" \
             '.inbounds[] | select(.tag == $tg and .protocol == "tunnel") | .port') || return 1
         if ! _validate_port "$tunnel_port"; then
             _error "config 中的 tunnel 端口无效, 无法安全修改端口: $tunnel_tag"
             return 1
-        fi
-        # 先以 metadata 交叉确认共享引用；旧节点即使 config target 缺失/格式异常，
-        # 也不能把仍被引用的 tunnel 当成独占资源。
-        local peer peer_tunnel
-        for peer in "$NODES_DIR"/*.json; do
-            [ -f "$peer" ] || continue
-            [ "$peer" = "$meta" ] && continue
-            jq -e . "$peer" >/dev/null 2>&1 || {
-                _error "其他节点 metadata 无法解析, 无法确认 tunnel 是否共享: $peer"
-                return 1
-            }
-            peer_tunnel=$(jq -r '.tunnel_tag // empty' "$peer" 2>/dev/null)
-            if [ -n "$peer_tunnel" ] && [ "$peer_tunnel" = "$tunnel_tag" ]; then
-                shared_tunnel=1; break
-            fi
-        done
-        if [ "$shared_tunnel" -eq 0 ]; then
-            targets=$(_config_jq -r --arg t "$tag" \
-                '.inbounds[] | select(.tag != $t and .protocol == "vless")
-                 | .streamSettings.realitySettings.target // empty') || return 1
-            while IFS= read -r target; do
-                [ -n "$target" ] || continue
-                local parsed_host parsed_port
-                parsed_host=$(jq -nr --arg v "$target" 'try ($v | capture("^(?<host>\\[[^]]+\\]|[^:]+):(?<port>[0-9]+)$") | .host) catch empty')
-                parsed_port=$(jq -nr --arg v "$target" 'try ($v | capture("^(?<host>\\[[^]]+\\]|[^:]+):(?<port>[0-9]+)$") | .port) catch empty')
-                if [ -z "$parsed_host" ] || [ -z "$parsed_port" ]; then
-                    _error "config 中存在无法解析的 Reality target, 无法确认 tunnel 是否共享"
-                    return 1
-                fi
-                if [ "$(jq -nr --arg p "$parsed_port" --argjson t "$tunnel_port" 'try (($p | tonumber) == $t) catch false')" = true ]; then
-                    host="${parsed_host#[}"; host="${host%]}"
-                    if _is_reality_loopback_host "$host"; then shared_tunnel=1; break; fi
-                fi
-            done <<< "$targets"
-        fi
-        if [ "$shared_tunnel" -eq 1 ]; then
-            new_tunnel_tag="$tunnel_tag"
-        else
-            new_tunnel_tag="${tunnel_tag%-*}-${newport}"
         fi
     fi
 
@@ -5011,14 +5431,14 @@ _reality_port_txn_locked() {
         return 1
     fi
 
-    # 新metadata仅内存构造；port/tag/tunnel_tag/name/share_link一起更新。
+    # 新metadata仅内存构造；port/tag/name/share_link一起更新(tunnel_tag 不变)。
     local tmpm newmeta newlink old_name new_name
     tmpm=$(mktemp "${meta}.port.XXXXXX") || { _error "创建临时文件失败"; return 1; }
     old_name=$(jq -r '.name' "$meta")
     # 仅替换 "-<oldport>" 后缀, 全局子串替换会破坏名称中含端口号的其他数字
     new_name=$(_rename_node_with_port "$old_name" "$oldport" "$newport")
     # 顺带回填 reality_mode/tunnel_port —— 旧节点(无这些字段)改端口后元数据自描述, 不再依赖推导
-    if ! jq --argjson p "$newport" --arg nt "$new_tag" --arg ntg "$new_tunnel_tag" \
+    if ! jq --argjson p "$newport" --arg nt "$new_tag" --arg ntg "$tunnel_tag" \
         --arg nn "$new_name" --arg rm "$rmode" --argjson tp "${tunnel_port:-0}" \
         '.port=$p | .tag=$nt | (if $ntg != "" then .tunnel_tag=$ntg | .tunnel_port=$tp else . end) | .name=$nn | .reality_mode=$rm' \
         "$meta" > "$tmpm"; then
@@ -5069,19 +5489,7 @@ _reality_port_txn_locked() {
     local jq_filter
     jq_filter='(.inbounds[] | select(.tag == $t) | .tag) = $new_t
 | (.inbounds[] | select(.tag == $new_t) | .port) = $p'
-    if [ -n "$tunnel_tag" ] && [ "$tunnel_tag" != "$new_tunnel_tag" ]; then
-        jq_filter="$jq_filter
-| (.inbounds[] | select(.tag == \$tg) | .tag) = \$new_tg
-| .routing.rules |= map(
-    if .inboundTag == null then .
-    elif (.inboundTag | type) == \"array\"
-    then .inboundTag |= map(if . == \$tg then \$new_tg else . end)
-    elif (.inboundTag | type) == \"string\"
-    then .inboundTag |= (split(\",\") | map(if . == \$tg then \$new_tg else . end) | join(\",\"))
-    else . end)"
-    fi
-    if ! _mutate_config --arg t "$tag" --arg new_t "$new_tag" --argjson p "$newport" \
-         --arg tg "$tunnel_tag" --arg new_tg "$new_tunnel_tag" "$jq_filter"; then
+    if ! _mutate_config --arg t "$tag" --arg new_t "$new_tag" --argjson p "$newport" "$jq_filter"; then
         _error "端口配置提交失败, 回滚元数据到旧文件名与旧内容..."
         rrok=0
         rm -f "$NODES_DIR/${new_tag}.json" 2>/dev/null
@@ -5093,10 +5501,8 @@ _reality_port_txn_locked() {
     fi
     rm -f "$journal"
 
-    if [ "$shared_tunnel" -eq 1 ]; then
-        _success "端口已改为 ${newport}(节点标签已更新, 共享 tunnel 标签保持不变)"
-    elif [ "$rmode" = "tunnel" ]; then
-        _success "端口已改为 ${newport}(标签与 tunnel 标签已同步更新)"
+    if [ "$rmode" = "tunnel" ]; then
+        _success "端口已改为 ${newport}(标签已同步更新, tunnel 标签保持不变)"
     else
         _success "端口已改为 ${newport}(直连模式, 标签已同步更新)"
     fi
@@ -5139,7 +5545,7 @@ _port_txn_journal_write() {  # <old_path> <new_path> <kind> <oldport> <newport> 
 
 _port_txn_build_newmeta() {
     local meta="$1" orig="$2" oldport="$3" newport="$4"
-    local proto old_name new_name tmpm newlink="" rebuild_rc=0 newmeta=""
+    local proto old_name new_name tmpm newlink="" newmeta=""
     proto=$(jq -r '.protocol // empty' <<< "$orig" 2>/dev/null) || return 1
     old_name=$(jq -r '.name // empty' <<< "$orig" 2>/dev/null) || return 1
     new_name=$(_rename_node_with_port "$old_name" "$oldport" "$newport")
@@ -5153,35 +5559,56 @@ _port_txn_build_newmeta() {
         rm -f "$tmpm"
         return 1
     fi
-    case "$proto" in
-        vless-enc) newlink=$(_rebuild_vless_enc_link "$tmpm") || rebuild_rc=1 ;;
-        vless-xhttp-cdn|vless-ws-cdn) newlink=$(_rebuild_cdn_link "$tmpm") || rebuild_rc=1 ;;
-        socks)
-            local s_user s_pass s_addr
-            s_user=$(jq -r '.username // empty' "$tmpm") || rebuild_rc=1
-            s_pass=$(jq -r '.password // empty' "$tmpm") || rebuild_rc=1
-            s_addr=$(jq -r '.link_addr // empty' "$tmpm") || rebuild_rc=1
-            if [ -n "$s_user" ] && [ -n "$s_addr" ]; then
-                newlink="socks5://$(_url_encode "$s_user"):$(_url_encode "$s_pass")@$(_link_host "$s_addr"):${newport}#$(_url_encode "$new_name")"
-            else
-                rebuild_rc=1
-            fi
-            ;;
-        *)
-            local oldlink
-            oldlink=$(jq -r '.share_link // empty' <<< "$orig" 2>/dev/null)
-            newlink=$(_rewrite_link_port "$oldlink" "$oldport" "$newport")
-            [ -n "$newlink" ] || rebuild_rc=1
-            ;;
-    esac
-    if [ "$rebuild_rc" -ne 0 ] || [ -z "$newlink" ]; then
-        newmeta=$(cat "$tmpm" 2>/dev/null) || newmeta=""
-    else
+    if newlink=$(_rebuild_link_for_meta "$tmpm" "$proto" "$oldport" "$newport"); then
         newmeta=$(jq --arg l "$newlink" '.share_link=$l' "$tmpm") || newmeta=""
+    else
+        newmeta=$(cat "$tmpm" 2>/dev/null) || newmeta=""
     fi
     rm -f "$tmpm"
     [ -n "$newmeta" ] || return 1
     printf '%s' "$newmeta"
+}
+
+# 按协议从临时元数据重建分享链接；端口替换所需 oldport/newport 由调用方给定。
+# 失败返回 1 且不输出；Hy2 走 _hy2_gen_newmeta(含证书字段), 由调用方单独处理。
+_rebuild_link_for_meta() {   # <tmp_meta> <proto> <oldport> <newport>
+    local tmpm="$1" proto="$2" oldport="$3" newport="$4" newlink=""
+    case "$proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            newlink=$(_rebuild_reality_link "$tmpm") || return 1
+            ;;
+        vless-enc) newlink=$(_rebuild_vless_enc_link "$tmpm") || return 1 ;;
+        vless-xhttp-cdn|vless-ws-cdn) newlink=$(_rebuild_cdn_link "$tmpm") || return 1 ;;
+        shadowsocks)
+            local ss_method ss_pass ss_addr ss_name ss_b64
+            ss_method=$(jq -r '.method // empty' "$tmpm") || return 1
+            ss_pass=$(jq -r '.password // empty' "$tmpm") || return 1
+            ss_addr=$(jq -r '.link_addr // empty' "$tmpm") || return 1
+            ss_name=$(jq -r '.name // empty' "$tmpm") || return 1
+            [ -n "$ss_method" ] && [ -n "$ss_addr" ] || return 1
+            ss_b64=$(printf '%s' "${ss_method}:${ss_pass}" | base64 | tr -d '\n=' | tr '+/' '-_')
+            newlink="ss://${ss_b64}@$(_link_host "$ss_addr"):${newport}#$(_url_encode "$ss_name")"
+            ;;
+        socks)
+            local s_user s_pass s_addr s_name
+            s_user=$(jq -r '.username // empty' "$tmpm") || return 1
+            s_pass=$(jq -r '.password // empty' "$tmpm") || return 1
+            s_addr=$(jq -r '.link_addr // empty' "$tmpm") || return 1
+            s_name=$(jq -r '.name // empty' "$tmpm") || return 1
+            [ -n "$s_user" ] && [ -n "$s_addr" ] || return 1
+            printf 'socks5://%s:%s@%s:%s#%s' \
+                "$(_url_encode "$s_user")" "$(_url_encode "$s_pass")" \
+                "$(_link_host "$s_addr")" "$newport" "$(_url_encode "$s_name")"
+            return 0
+            ;;
+        *)
+            local oldlink
+            oldlink=$(jq -r '.share_link // empty' "$tmpm") || return 1
+            newlink=$(_rewrite_link_port "$oldlink" "$oldport" "$newport")
+            ;;
+    esac
+    [ -n "$newlink" ] || return 1
+    printf '%s' "$newlink"
 }
 
 

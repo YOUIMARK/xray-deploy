@@ -149,7 +149,7 @@ hop_ranges_invalid_value_fail_closed() (
 )
 check 'invalid hop_ranges value is treated as unreadable (fail-closed)' hop_ranges_invalid_value_fail_closed
 
-# SS 的 network 在 settings 下(模板), 兼容顶层写法; _modify_port 用它判定 UDP。
+# SS 的 network 使用 settings.network; allowedNetwork 属于 tunnel/dokodemo, 顶层写法不参与判定。
 inbound_network_probe() (
     local dir="$TMP/net-probe"
     CONFIG_DIR="$dir/confs" BACKUP_DIR="$dir/backup" STATE_DIR="$dir/state"
@@ -159,14 +159,16 @@ inbound_network_probe() (
         {"tag":"ss-tcp","protocol":"shadowsocks","port":1,"settings":{"network":"tcp"}},
         {"tag":"ss-udp","protocol":"shadowsocks","port":2,"settings":{"network":"tcp,udp"}},
         {"tag":"ss-none","protocol":"shadowsocks","port":3,"settings":{}},
-        {"tag":"ss-top","protocol":"shadowsocks","port":4,"network":"udp"}]}' >/dev/null || return 1
+        {"tag":"ss-legacy","protocol":"shadowsocks","port":4,"settings":{"allowedNetwork":"udp"}},
+        {"tag":"ss-top","protocol":"shadowsocks","port":5,"network":"udp"}]}' >/dev/null || return 1
     [ "$(_inbound_network ss-tcp)" = "tcp" ] || return 1
     [ "$(_inbound_network ss-udp)" = "tcp,udp" ] || return 1
     [ -z "$(_inbound_network ss-none)" ] || return 1
-    [ "$(_inbound_network ss-top)" = "udp" ] || return 1
+    [ -z "$(_inbound_network ss-legacy)" ] || return 1
+    [ -z "$(_inbound_network ss-top)" ] || return 1
     [ -z "$(_inbound_network missing)" ]
 )
-check 'inbound network reads settings.network and top-level fallback' inbound_network_probe
+check 'inbound network reads settings.network only' inbound_network_probe
 
 # 跳跃冲突用的 UDP 入站枚举必须覆盖真实 config 能力, 端口范围也要展开。
 udp_port_ranges_probe() (
@@ -386,9 +388,9 @@ for addr_key in address rewriteAddress; do
     reality_fixture "single-$addr_key" false "$addr_key" || exit 1
     rc=0; _reality_port_txn xd-reality-vision-443 "$NODES_DIR/xd-reality-vision-443.json" 443 8443 || rc=$?
     check "single $addr_key transaction succeeds" eq "$rc" 0
-    check "single $addr_key tunnel still renamed" jq -e '.tunnel_tag == "tunnel-site-10443-8443"' "$NODES_DIR/xd-reality-vision-8443.json"
-    check "single $addr_key route follows renamed tunnel" _config_jq -e '.routing.rules[0].inboundTag == ["tunnel-site-10443-8443"]'
-    check "single $addr_key address/port untouched" _config_jq -e --arg key "$addr_key" '.inbounds[1] | .tag == "tunnel-site-10443-8443" and .port == 10443 and .settings[$key] == "site.example" and .settings.rewritePort == 443'
+    check "single $addr_key tunnel tag unchanged" jq -e '.tunnel_tag == "tunnel-site-10443-443"' "$NODES_DIR/xd-reality-vision-8443.json"
+    check "single $addr_key route keeps tunnel tag" _config_jq -e '.routing.rules[0].inboundTag == ["tunnel-site-10443-443"]'
+    check "single $addr_key address/port untouched" _config_jq -e --arg key "$addr_key" '.inbounds[1] | .tag == "tunnel-site-10443-443" and .port == 10443 and .settings[$key] == "site.example" and .settings.rewritePort == 443'
 done
 
 # 分别在 metadata 提交后与 config 提交后中断, 使用真实 journal 写入器。
@@ -933,7 +935,7 @@ missing_tunnel_port_probe() (
     local rc=0
     _reality_port_txn xd-reality-vision-443 "$NODES_DIR/xd-reality-vision-443.json" 443 8443 || rc=$?
     eq "$rc" 0 &&
-        jq -e '.port == 8443 and .tunnel_tag == "tunnel-site-10443-8443" and .tunnel_port == 10443' "$NODES_DIR/xd-reality-vision-8443.json"
+        jq -e '.port == 8443 and .tunnel_tag == "tunnel-site-10443-443" and .tunnel_port == 10443' "$NODES_DIR/xd-reality-vision-8443.json"
 )
 check 'missing tunnel_port is derived from config and backfilled' missing_tunnel_port_probe
 
@@ -1198,6 +1200,471 @@ metadata_unlink_failure_probe() (
     [ -f "$NODES_DIR/$tag.json" ]
 )
 check 'metadata unlink failure prevents delete success' metadata_unlink_failure_probe
+
+node_id_taken_probe() (
+    local d="$TMP/node-id-taken"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"a","protocol":"socks"}' > "$NODES_DIR/a.json"
+    _node_id_taken "node.0123456789abcdef" || return 1
+    _config_write_merged '{"inbounds":[{"tag":"node.1111111111111111","protocol":"socks","port":10808}]}' || return 1
+    _node_id_taken "node.1111111111111111" || return 1
+    ! _node_id_taken "node.ffffffffffffffff"
+)
+check 'node id occupancy covers metadata ids and inbound tags' node_id_taken_probe
+
+node_id_backfill_probe() (
+    local d="$TMP/node-id-backfill" a_id
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { : > "$d/lock-called"; "$@"; }
+    _txn_allow_config_write() { return 0; }
+    printf '%s\n' '{"tag":"legacy-a","protocol":"shadowsocks","port":8443,"name":"A"}' > "$NODES_DIR/legacy-a.json"
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"keep","protocol":"shadowsocks","port":8444,"name":"B"}' > "$NODES_DIR/keep.json"
+    printf '%s\n' 'not-json' > "$NODES_DIR/broken.json"
+    _auto_assign_node_ids || return 1
+    a_id=$(jq -r '.id // empty' "$NODES_DIR/legacy-a.json")
+    [[ "$a_id" =~ ^node\.[0-9a-f]{16}$ ]] || return 1
+    [ "$(jq -r '.id' "$NODES_DIR/keep.json")" = "node.0123456789abcdef" ] || return 1
+    jq -e 'type == "object"' "$NODES_DIR/broken.json" >/dev/null 2>&1 && return 1
+    [ -f "$d/lock-called" ] || return 1
+    return 0
+)
+check 'startup backfill assigns ids without touching valid or broken metadata' node_id_backfill_probe
+
+tunnel_migration_probe() (
+    local d="$TMP/tunnel-migration"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _with_config_write_barrier() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s\n' "$STATE_DIR/reset.txn"; }
+    _config_write_merged '{
+        "inbounds":[
+          {"tag":"xd-reality-vision-443","protocol":"vless","port":443,
+           "streamSettings":{"security":"reality","realitySettings":{"target":"127.0.0.1:10443","serverNames":["site.example"]}}},
+          {"tag":"Tunnel-site.example-10443-443","protocol":"tunnel","listen":"127.0.0.1","port":10443,
+           "settings":{"network":"tcp","address":"site.example","port":443,"allowedNetwork":"tcp","rewriteAddress":"site.example","rewritePort":443}}
+        ],
+        "routing":{"rules":[{"type":"field","inboundTag":["Tunnel-site.example-10443-443"],"domain":["full:site.example"],"outboundTag":"direct"}]}
+    }' || return 1
+    printf '%s\n' '{"id":"node.a1b2c3d4e5f60718","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-site.example-10443-443","tunnel_port":10443,"sni":"site.example"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _auto_migrate_tunnel_tags || return 1
+    _config_jq -e '.inbounds[1].tag == "reality-tunnel-node.a1b2c3d4e5f60718"
+        and (.inbounds[1].settings | has("network") | not)
+        and (.inbounds[1].settings | has("address") | not)
+        and (.inbounds[1].settings | has("port") | not)
+        and .inbounds[1].settings.rewriteAddress == "site.example"
+        and .routing.rules[0].inboundTag == ["reality-tunnel-node.a1b2c3d4e5f60718"]' || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "reality-tunnel-node.a1b2c3d4e5f60718" ] || return 1
+    _auto_migrate_tunnel_tags || return 1
+    return 0
+)
+check 'startup migration renames tunnel tag, promotes legacy fields and is idempotent' tunnel_migration_probe
+
+tunnel_migration_repair_probe() (
+    local d="$TMP/tunnel-migration-repair"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _with_config_write_barrier() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s\n' "$STATE_DIR/reset.txn"; }
+    _config_write_merged '{
+        "inbounds":[{"tag":"reality-tunnel-node.a1b2c3d4e5f60718","protocol":"tunnel","listen":"127.0.0.1","port":10443,
+          "settings":{"rewriteAddress":"site.example","rewritePort":443,"allowedNetwork":"tcp"}}]
+    }' || return 1
+    printf '%s\n' '{"id":"node.a1b2c3d4e5f60718","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-site.example-10443-443","tunnel_port":10443}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _auto_migrate_tunnel_tags || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "reality-tunnel-node.a1b2c3d4e5f60718" ]
+)
+check 'startup migration repairs metadata when config already uses the new tag' tunnel_migration_repair_probe
+
+tunnel_migration_shared_probe() (
+    local d="$TMP/tunnel-migration-shared"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _with_config_write_barrier() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s\n' "$STATE_DIR/reset.txn"; }
+    _config_write_merged '{
+        "inbounds":[
+          {"tag":"Tunnel-site.example-10443-443","protocol":"tunnel","listen":"127.0.0.1","port":10443,
+           "settings":{"network":"tcp","address":"site.example","port":443}}
+        ],
+        "routing":{"rules":[{"type":"field","inboundTag":"Tunnel-site.example-10443-443","domain":["full:site.example"],"outboundTag":"direct"}]}
+    }' || return 1
+    printf '%s\n' '{"id":"node.ffffffffffffffff","tag":"xd-reality-vision-8443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-site.example-10443-443","tunnel_port":10443}' \
+        > "$NODES_DIR/xd-reality-vision-8443.json" || return 1
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-site.example-10443-443","tunnel_port":10443}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _auto_migrate_tunnel_tags || return 1
+    _config_jq -e '.inbounds[0].tag == "reality-tunnel-node.0123456789abcdef"
+        and .inbounds[0].settings.allowedNetwork == "tcp"
+        and .inbounds[0].settings.rewriteAddress == "site.example"
+        and .inbounds[0].settings.rewritePort == 443
+        and (.inbounds[0].settings | has("network") | not)
+        and (.inbounds[0].settings | has("address") | not)
+        and (.inbounds[0].settings | has("port") | not)
+        and .routing.rules[0].inboundTag == "reality-tunnel-node.0123456789abcdef"' || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-8443.json")" = "reality-tunnel-node.0123456789abcdef" ] || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "reality-tunnel-node.0123456789abcdef" ] || return 1
+)
+check 'startup migration shares one tunnel by smallest referenced node id' tunnel_migration_shared_probe
+
+reconcile_probe() (
+    local d="$TMP/reconcile" link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[{"tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+        "settings":{"method":"aes-128-gcm","password":"pw"}}]}' || return 1
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+        "method":"aes-128-gcm","password":"pw","link_addr":"edge.example",
+        "share_link":"ss://YWVzLTEyOC1nY206cHc=@edge.example:8443#SS-8443"}' > "$NODES_DIR/xd-ss-8443.json"
+    [ -z "$(_node_drift_reasons xd-ss-8443)" ] || return 1
+    _mutate_config '.inbounds[0].port=9443' || return 1
+    _node_drift_reasons xd-ss-8443 | grep -q '端口不一致' || return 1
+    [ "$(_node_drift_count)" = "1" ] || return 1
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _reconcile_all_locked xd-ss-8443 || return 1
+    [ -z "$(_node_drift_reasons xd-ss-8443)" ] || return 1
+    [ "$(jq -r '.port' "$NODES_DIR/xd-ss-8443.json")" = "9443" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-ss-8443.json")
+    [[ "$link" == *":9443"* ]] || return 1
+    return 0
+)
+check 'reconcile backfills facts from config and rebuilds the share link' reconcile_probe
+
+# 协调后分享链接必须反映 config 里的新凭据: SS 换 method/password、Reality 换 UUID/SNI、Hy2 换 auth。
+reconcile_link_protocols_probe() (
+    local d="$TMP/reconcile-links" ss_link want_ss r_link h_link
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+         "settings":{"method":"aes-256-gcm","password":"newpw"}},
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"new-uuid"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-LINK","serverNames":["site.example"],"target":"site.example:443"}}},
+        {"tag":"xd-hy2-8443","protocol":"hysteria","port":8443,"listen":"::",
+         "settings":{"version":2,"clients":[{"auth":"new-auth"}]}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000001","tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+        "method":"aes-128-gcm","password":"oldpw","link_addr":"edge.example","name":"SS-8443",
+        "share_link":"ss://old"}' > "$NODES_DIR/xd-ss-8443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000002","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"old-uuid","sni":"old.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000003","tag":"xd-hy2-8443","protocol":"hysteria2","port":8443,"listen":"::",
+        "auth":"old-auth","congestion":"bbr","link_addr":"edge.example","name":"H-8443",
+        "share_link":"hy2://old"}' > "$NODES_DIR/xd-hy2-8443.json" || return 1
+    _reconcile_node_locked xd-ss-8443 || return 1
+    _reconcile_node_locked xd-reality-vision-443 || return 1
+    _reconcile_node_locked xd-hy2-8443 || return 1
+    ss_link=$(jq -r '.share_link' "$NODES_DIR/xd-ss-8443.json")
+    want_ss="ss://$(printf '%s' 'aes-256-gcm:newpw' | base64 | tr -d '\n=' | tr '+/' '-_')@edge.example:8443#SS-8443"
+    [ "$ss_link" = "$want_ss" ] || return 1
+    r_link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")
+    [[ "$r_link" == *"new-uuid"* ]] || return 1
+    [[ "$r_link" == *"sni=site.example"* ]] || return 1
+    h_link=$(jq -r '.share_link' "$NODES_DIR/xd-hy2-8443.json")
+    [[ "$h_link" == *"$(_url_encode 'new-auth')"* ]] || return 1
+    [[ "$h_link" != *"old-auth"* ]]
+)
+check 'reconcile rebuilds protocol-specific links from config credentials' reconcile_link_protocols_probe
+
+# 重复 tag 时无法判断权威入站; 必须拒绝, 不能按首条回灌并报告成功。
+reconcile_duplicate_tag_probe() (
+    local d="$TMP/reconcile-dup" before
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"dup","protocol":"shadowsocks","port":8443,"listen":"::",
+         "settings":{"method":"aes-256-gcm","password":"pw-a"}},
+        {"tag":"dup","protocol":"shadowsocks","port":9443,"listen":"::",
+         "settings":{"method":"aes-128-gcm","password":"pw-b"}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000004","tag":"dup","protocol":"shadowsocks","port":8443,"listen":"::",
+        "method":"aes-256-gcm","password":"pw-a","link_addr":"edge.example","name":"DUP","share_link":"ss://old"}' \
+        > "$NODES_DIR/dup.json" || return 1
+    before=$(cat "$NODES_DIR/dup.json")
+    _reconcile_node_locked dup && return 1
+    [ "$(cat "$NODES_DIR/dup.json")" = "$before" ]
+)
+check 'reconcile refuses duplicate inbound tags' reconcile_duplicate_tag_probe
+
+# tunnel 关联已丢失时不能删 tunnel_tag/tunnel_port, 否则关联被永久抹掉且漂移看起来已消除。
+reconcile_tunnel_missing_probe() (
+    local d="$TMP/reconcile-tunnel-gone"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-TUN","serverNames":["site.example"],"target":"127.0.0.1:10443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000005","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"tunnel",
+        "tunnel_tag":"reality-tunnel-node.0000000000000005","tunnel_port":10443,
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "reality-tunnel-node.0000000000000005" ] || return 1
+    [ "$(jq -r '.tunnel_port' "$NODES_DIR/xd-reality-vision-443.json")" = "10443" ]
+)
+check 'reconcile keeps tunnel association when tunnel inbound is gone' reconcile_tunnel_missing_probe
+
+# 协调不改 config, SNI 与 tunnel rewriteAddress 不一致时无法收敛; 必须拒绝而不是报告成功。
+reconcile_sni_conflict_probe() (
+    local d="$TMP/reconcile-sni"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-SNI","serverNames":["a.example"],"target":"127.0.0.1:10443"}}},
+        {"tag":"reality-tunnel-node.0000000000000006","protocol":"tunnel","port":10443,"listen":"127.0.0.1",
+         "settings":{"allowedNetwork":"tcp","rewriteAddress":"b.example","rewritePort":443}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000006","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"b.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"tunnel",
+        "tunnel_tag":"reality-tunnel-node.0000000000000006","tunnel_port":10443,
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.sni' "$NODES_DIR/xd-reality-vision-443.json")" = "b.example" ]
+)
+check 'reconcile refuses SNI that disagrees with tunnel rewriteAddress' reconcile_sni_conflict_probe
+
+# XHTTP Reality 的 path 与 Reality shortId 也必须进漂移检测并回灌, 否则分享链接永远落后于 config。
+reconcile_xhttp_path_shortid_probe() (
+    local d="$TMP/reconcile-xhttp" reasons link
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/newpath"},
+           "realitySettings":{"privateKey":"PRIV-XHTTP","serverNames":["site.example"],"shortIds":["newshort"],
+             "target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000007","tag":"xd-reality-xhttp-443","protocol":"vless-xhttp-reality",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PK","short_id":"oldshort",
+        "path":"/oldpath","link_addr":"edge.example","name":"RX-443","reality_mode":"direct",
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-xhttp-443.json" || return 1
+    reasons=$(_node_drift_reasons xd-reality-xhttp-443)
+    [[ "$reasons" == *"路径"* ]] || return 1
+    [[ "$reasons" == *"ShortID"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ -z "$(_node_drift_reasons xd-reality-xhttp-443)" ] || return 1
+    [ "$(jq -r '.short_id' "$NODES_DIR/xd-reality-xhttp-443.json")" = "newshort" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" == *"sid=newshort"* ]] || return 1
+    [[ "$link" == *"path=%2Fnewpath"* ]]
+)
+check 'reconcile syncs XHTTP path and Reality shortId' reconcile_xhttp_path_shortid_probe
+
+# flow 会写进分享链接, 改 config 后必须能发现并回灌(含清空的情况)。
+reconcile_reality_flow_probe() (
+    local d="$TMP/reconcile-flow" link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-STUB"; return 0; }
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1","flow":"xtls-rprx-vision"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-FLOW","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.000000000000000c","tag":"xd-reality-xhttp-443","protocol":"vless-xhttp-reality",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"PBK-STUB","short_id":"ab",
+        "path":"/p","flow":"","link_addr":"edge.example","name":"RX-443","reality_mode":"direct",
+        "share_link":"vless://old"}' > "$NODES_DIR/xd-reality-xhttp-443.json" || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-443)" == *"flow"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ "$(jq -r '.flow' "$NODES_DIR/xd-reality-xhttp-443.json")" = "xtls-rprx-vision" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" == *"flow=xtls-rprx-vision"* ]] || return 1
+    # 反向: config 清空 flow 后协调必须把元数据里的旧 flow 也清掉
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-xhttp-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-FLOW","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-443)" == *"flow"* ]] || return 1
+    _reconcile_node_locked xd-reality-xhttp-443 || return 1
+    [ -z "$(jq -r '.flow' "$NODES_DIR/xd-reality-xhttp-443.json")" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-xhttp-443.json")
+    [[ "$link" != *"flow="* ]]
+)
+check 'reconcile syncs Reality flow both ways' reconcile_reality_flow_probe
+
+# 换私钥后旧公钥必须被发现并回灌, 否则客户端 pbk 与服务端不匹配。
+reconcile_reality_pubkey_probe() (
+    local d="$TMP/reconcile-pbk" link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-$1"; return 0; }
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-TCP","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}},
+        {"tag":"xd-reality-xhttp-8443","protocol":"vless","port":8443,"listen":"::",
+         "settings":{"clients":[{"id":"u-2"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-XHTTP","serverNames":["site2.example"],
+             "shortIds":["cd"],"target":"site2.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000008","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"OLD","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000009","tag":"xd-reality-xhttp-8443","protocol":"vless-xhttp-reality",
+        "port":8443,"listen":"::","uuid":"u-2","sni":"site2.example","public_key":"OLD2","short_id":"cd",
+        "path":"/p","link_addr":"edge.example","name":"RX-8443","reality_mode":"direct",
+        "share_link":"vless://old2"}' > "$NODES_DIR/xd-reality-xhttp-8443.json" || return 1
+    [[ "$(_node_drift_reasons xd-reality-vision-443)" == *"公钥不一致"* ]] || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-8443)" == *"公钥不一致"* ]] || return 1
+    _reconcile_node_locked xd-reality-vision-443 || return 1
+    _reconcile_node_locked xd-reality-xhttp-8443 || return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-vision-443.json")" = "PBK-PRIV-TCP" ] || return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-xhttp-8443.json")" = "PBK-PRIV-XHTTP" ] || return 1
+    [ -z "$(_node_drift_reasons xd-reality-vision-443)" ] || return 1
+    [ -z "$(_node_drift_reasons xd-reality-xhttp-8443)" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")
+    [[ "$link" == *"pbk=PBK-PRIV-TCP"* ]]
+)
+check 'reconcile re-derives Reality public key from privateKey' reconcile_reality_pubkey_probe
+
+# 推导失败不能被缓存: 修好核心后同一私钥必须能重新推导; 成功结果才缓存。
+reality_pubkey_retry_probe() (
+    local d="$TMP/pbk-retry"
+    mkdir -p "$d" || return 1
+    printf '#!/bin/bash\nprintf "PrivateKey: x\\nPassword (PublicKey): FAKE-PBK\\n"\n' > "$d/fake-xray" || return 1
+    chmod +x "$d/fake-xray" || return 1
+    XRAY_BIN="$d/nope"
+    _reality_public_from_private "PRIV-RETRY" && return 1
+    XRAY_BIN="$d/fake-xray"
+    _reality_public_from_private "PRIV-RETRY" || return 1
+    [ "$REALITY_DERIVED_PK" = "FAKE-PBK" ] || return 1
+    # 成功后应命中缓存, 即使核心路径已不可用
+    XRAY_BIN="$d/nope"
+    _reality_public_from_private "PRIV-RETRY" && [ "$REALITY_DERIVED_PK" = "FAKE-PBK" ]
+)
+check 'reality public key retries after a failed derivation' reality_pubkey_retry_probe
+
+# 私钥存在但推导失败时必须拒绝协调, 不能沿用旧公钥生成链接并报告成功。
+reconcile_pubkey_fail_probe() (
+    local d="$TMP/pbk-fail"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-X","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.000000000000000a","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"OLD","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    XRAY_BIN="$d/missing-xray"
+    _reconcile_node_locked xd-reality-vision-443 && return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-vision-443.json")" = "OLD" ] || return 1
+    [ "$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")" = "vless://old" ]
+)
+check 'reconcile refuses when Reality public key cannot be derived' reconcile_pubkey_fail_probe
+
+# privateKey 是 Reality 必填项; 缺失或空串都必须报漂移并拒绝协调, 不能沿用旧公钥。
+reconcile_reality_missing_privkey_probe() (
+    local d="$TMP/pbk-missing" variant keyfrag
+    for variant in empty absent; do
+        rm -rf "$d"
+        mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+        eval "$actual_config_jq"
+        NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+        if [ "$variant" = "empty" ]; then keyfrag='"privateKey":"",'; else keyfrag=''; fi
+        _config_write_merged "{\"inbounds\":[
+            {\"tag\":\"xd-reality-vision-443\",\"protocol\":\"vless\",\"port\":443,\"listen\":\"::\",
+             \"settings\":{\"clients\":[{\"id\":\"u-1\"}]},
+             \"streamSettings\":{\"security\":\"reality\",\"network\":\"raw\",
+               \"realitySettings\":{${keyfrag}\"serverNames\":[\"site.example\"],
+                 \"shortIds\":[\"ab\"],\"target\":\"site.example:443\"}}}]}" || return 1
+        printf '%s\n' '{"id":"node.000000000000000b","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+            "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"OLD","short_id":"ab",
+            "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+            > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+        [[ "$(_node_drift_reasons xd-reality-vision-443)" == *"privateKey"* ]] || return 1
+        _reconcile_node_locked xd-reality-vision-443 && return 1
+        [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-vision-443.json")" = "OLD" ] || return 1
+        [ "$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")" = "vless://old" ] || return 1
+    done
+    return 0
+)
+check 'reconcile reports and refuses missing or empty Reality privateKey' reconcile_reality_missing_privkey_probe
+
+# 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
+tunnel_migration_missing_noop_probe() (
+    local d="$TMP/tunnel-migration-noop"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _config_write_merged '{"inbounds":[]}' || return 1
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-gone.example-10443-443","tunnel_port":10443}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _mutate_config() { printf 'mutated\n' >> "$d/mutated"; return 0; }
+    _auto_migrate_tunnel_tags || return 1
+    [ ! -e "$d/mutated" ] || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "Tunnel-gone.example-10443-443" ]
+)
+check 'startup migration skips config write when only missing tunnels remain' tunnel_migration_missing_noop_probe
+
+reconcile_missing_probe() (
+    local d="$TMP/reconcile-missing" reasons
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[]}' || return 1
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"gone","protocol":"shadowsocks","port":8443,"name":"G"}' > "$NODES_DIR/gone.json"
+    reasons=$(_node_drift_reasons gone)
+    [[ "$reasons" == *"入站数=0"* ]] || return 1
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _reconcile_node_locked gone && return 1
+    _reconcile_all_locked gone || return 1
+    [ -f "$NODES_DIR/gone.json" ]
+)
+check 'reconcile reports missing inbound without deleting metadata' reconcile_missing_probe
 
 printf 'node-alignment: %s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
