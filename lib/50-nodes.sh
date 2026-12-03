@@ -4599,10 +4599,17 @@ _tpl_path() {
 # 按 config.json 同步节点元数据并重建全部分享链接；不改写 config.json。
 # ---------------------------------------------------------------------------
 _sync_all_node_links_from_config() {
-    _with_config_lock _sync_all_node_links_from_config_locked
+    _with_config_lock _with_config_write_barrier _sync_all_node_links_from_config_locked
 }
 
 _sync_all_node_links_from_config_locked() {
+    if ! declare -F _txn_allow_config_write >/dev/null 2>&1; then
+        _error "缺少配置事务闸门助手, 已拒绝生成节点链接"
+        return 1
+    fi
+    if ! _txn_allow_config_write; then
+        return 1
+    fi
     local f tag rc ok=0 skip=0 fail=0
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
@@ -4631,7 +4638,7 @@ _sync_all_node_links_from_config_locked() {
 _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入站 1=失败
     local tag="$1"
     local f="$NODES_DIR/${tag}.json"
-    local inb n proto oldport newport newname tmpm newmeta newlink="" dpk="" link_ok=1
+    local inb n proto oldport newport newname tmpm newmeta newlink="" dpk="" link_ok=1 enc_stale=0
     local rmode="" ttag="" trc=0 tport="" old_ttag="" priv old_dec new_dec
     [ -f "$f" ] || return 1
     inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || {
@@ -4681,12 +4688,21 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
     fi
     newname=$(_rename_node_with_port "$(jq -r '.name // empty' "$f" 2>/dev/null)" "$oldport" "$newport")
 
-    # VLESS-ENC 的客户端 encryption 无法从服务端 decryption 反推; 变化时明确提示。
-    if [ "$proto" = "vless-enc" ]; then
+    # Hy2 端口跳跃的 DNAT 只能由端口事务同步; [r] 不能只改元数据/链接。
+    if [ "$proto" = "hysteria2" ] && [ "$newport" != "$oldport" ] \
+       && jq -e '(.hop_ranges // "") != ""' "$f" >/dev/null 2>&1; then
+        _error "Hy2 端口跳跃节点不能通过 [r] 改端口, 请使用 [3] 修改端口以同步 DNAT($tag)"
+        return 1
+    fi
+
+    # VLESS 的客户端 encryption 无法从服务端 decryption 反推; 变化时持续提示并标记未完全同步。
+    if [[ "$proto" == vless* ]]; then
         old_dec=$(jq -r '.decryption // empty' "$f" 2>/dev/null)
         new_dec=$(jq -r '.settings.decryption // empty' <<< "$inb" 2>/dev/null)
-        if [ -n "$new_dec" ] && [ "$new_dec" != "$old_dec" ]; then
-            _warn "VLESS-ENC 服务端 decryption 已变化, 客户端 encryption 无法自动推导($tag)"
+        if [ -n "$new_dec" ] && [ "$new_dec" != "$old_dec" ] \
+           && { [ "$new_dec" != "none" ] || [ -n "$old_dec" ]; }; then
+            _warn "VLESS 服务端 decryption 已变化, 客户端 encryption 无法自动推导, 请手动更新($tag)"
+            enc_stale=1
         fi
     fi
 
@@ -4709,7 +4725,6 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
         | (if (($inb.settings.password // "") == "") then . else .password = $inb.settings.password end)
         | (if (($inb.settings.users[0].user // "") == "") then . else .username = $inb.settings.users[0].user | .password = $inb.settings.users[0].pass | .auth = $inb.settings.users[0].user end)
         | (if (($inb.streamSettings.xhttpSettings.path // $inb.streamSettings.wsSettings.path // "") == "") then . else .path = ($inb.streamSettings.xhttpSettings.path // $inb.streamSettings.wsSettings.path) end)
-        | (if (($inb.settings.decryption // "") == "") then . else .decryption = $inb.settings.decryption end)
         | (if (($inb.settings // {}) | has("udp")) then .udp = $inb.settings.udp else . end)
         | (if (($inb.settings // {}) | has("ip")) then .udp_ip = $inb.settings.ip else . end)
         | (if (($quic.congestion // "") == "") then . else .congestion = $quic.congestion end)
@@ -4797,12 +4812,16 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
         _warn "同步失败: 元数据写入失败($tag)"
         return 1
     fi
-    if [ "$link_ok" = "1" ]; then
-        _info "已同步: $tag"
-        return 0
+    if [ "$link_ok" -ne 1 ]; then
+        _warn "已同步元数据, 但分享链接未重建($tag)"
+        return 1
     fi
-    _warn "已同步元数据, 但分享链接未重建($tag)"
-    return 1
+    if [ "$enc_stale" -eq 1 ]; then
+        _warn "已同步元数据, 但客户端 encryption 仍为旧值($tag)"
+        return 1
+    fi
+    _info "已同步: $tag"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -4827,8 +4846,16 @@ _view_nodes() {
         node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
         name=$(jq -r '.name // "—"' "$f" 2>/dev/null)
         proto=$(jq -r '.protocol // "—"' "$f" 2>/dev/null)
-        port=$(jq -r '.port // "—"' "$f" 2>/dev/null)
-        addr=$(jq -r '.link_addr // "—"' "$f" 2>/dev/null)
+        case "$proto" in
+            *-cdn)
+                port=$(jq -r '.preferred_port // "443"' "$f" 2>/dev/null)
+                addr=$(jq -r '.preferred_addr // .link_addr // "—"' "$f" 2>/dev/null)
+                ;;
+            *)
+                port=$(jq -r '.port // "—"' "$f" 2>/dev/null)
+                addr=$(jq -r '.link_addr // "—"' "$f" 2>/dev/null)
+                ;;
+        esac
         printf "  ${GREEN}[%d]${NC} %s  %s  %s  %s:%s\n" "$i" "$node_id" "$name" "$proto" "$addr" "$port"
         i=$((i+1))
     done

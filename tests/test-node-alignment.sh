@@ -1317,7 +1317,7 @@ config_sync_missing_probe() (
 check 'nodes missing from config are skipped without stale blocking' config_sync_missing_probe
 
 config_sync_encryption_warning_probe() (
-    local d="$TMP/config-sync-enc" out
+    local d="$TMP/config-sync-enc" out rc
     mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
     eval "$actual_config_jq"
     NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
@@ -1330,12 +1330,83 @@ config_sync_encryption_warning_probe() (
         {"tag":"enc","protocol":"vless","port":443,"listen":"::",
          "settings":{"clients":[{"id":"new-uuid"}],"decryption":"new-dec"},
          "streamSettings":{"security":"none","network":"raw"}}]}' || return 1
-    out=$(_sync_all_node_links_from_config 2>&1) || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
     [[ "$out" == *"encryption 无法自动推导"* ]] || return 1
-    jq -e '.uuid == "new-uuid" and .decryption == "new-dec" and .encryption == "old-enc"' \
-        "$NODES_DIR/enc.json" >/dev/null
+    jq -e '.uuid == "new-uuid" and .decryption == "old-dec" and .encryption == "old-enc"
+        and (.share_link | contains("encryption=old-enc"))' "$NODES_DIR/enc.json" >/dev/null || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [[ "$out" == *"encryption 无法自动推导"* ]]
 )
-check 'VLESS-ENC warns when client encryption cannot be derived' config_sync_encryption_warning_probe
+check 'VLESS encryption change keeps warning and old client encryption' config_sync_encryption_warning_probe
+
+config_sync_cdn_encryption_warning_probe() (
+    local d="$TMP/config-sync-cdn-enc" out rc
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _warn() { printf '%s\n' "$*"; }
+    jq -n '{id:"node.0000000000000008",tag:"cdn",name:"CDN-22222",protocol:"vless-xhttp-cdn",port:22222,
+        listen:"::",link_addr:"cf.example",uuid:"old-uuid",host:"cf.example",path:"/old",
+        preferred_addr:"cf.example",preferred_port:443,sni:"cf.example",fp:"chrome",alpn:"h2",flow:"",
+        encryption:"old-enc",decryption:"old-dec",share_link:"stale"}' > "$NODES_DIR/cdn.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"cdn","protocol":"vless","port":22222,"listen":"::",
+         "settings":{"clients":[{"id":"new-uuid"}],"decryption":"new-dec"},
+         "streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"auto","path":"/new"}}}]}' || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [[ "$out" == *"encryption 无法自动推导"* ]] || return 1
+    jq -e '.uuid == "new-uuid" and .path == "/new" and .decryption == "old-dec" and .encryption == "old-enc"
+        and (.share_link | contains("encryption=old-enc") and contains("path=%2Fnew"))' \
+        "$NODES_DIR/cdn.json" >/dev/null
+)
+check 'CDN VLESS encryption change warns and keeps old client encryption' config_sync_cdn_encryption_warning_probe
+
+config_sync_transaction_gate_probe() (
+    local d="$TMP/config-sync-gate" before out rc
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 1; }
+    jq -n '{id:"node.0000000000000009",tag:"ss",name:"SS-8443",protocol:"shadowsocks",port:8443,
+        link_addr:"203.0.113.1",method:"aes-256-gcm",password:"old",share_link:"keep"}' > "$NODES_DIR/ss.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"ss","protocol":"shadowsocks","port":9443,
+         "settings":{"method":"aes-128-gcm","password":"new"}}]}' || return 1
+    before=$(cat "$NODES_DIR/ss.json") || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [ "$(cat "$NODES_DIR/ss.json")" = "$before" ]
+)
+check 'config sync refuses to write while a transaction is pending' config_sync_transaction_gate_probe
+
+config_sync_hy2_hop_port_probe() (
+    local d="$TMP/config-sync-hy2-hop" before out rc
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    jq -n '{id:"node.000000000000000a",tag:"hy2",name:"H-8443",protocol:"hysteria2",port:8443,
+        listen:"::",link_addr:"203.0.113.9",auth:"auth",sni:"hy.example",self_signed:false,
+        hop_ranges:"20000:20010",share_link:"keep"}' > "$NODES_DIR/hy2.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"hy2","protocol":"hysteria","port":9443,"listen":"::",
+         "settings":{"version":2,"clients":[{"auth":"auth"}]},
+         "streamSettings":{"network":"hysteria","security":"tls",
+           "tlsSettings":{"alpn":["h3"],"certificates":[{"certificateFile":"/tmp/cert.pem","keyFile":"/tmp/key.pem"}]},
+           "hysteriaSettings":{"version":2}}}]}' || return 1
+    before=$(cat "$NODES_DIR/hy2.json") || return 1
+    : > "$TMP/errors"
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    grep -q 'DNAT(hy2)' "$TMP/errors" || return 1
+    [ "$(cat "$NODES_DIR/hy2.json")" = "$before" ]
+)
+check 'Hy2 hop port change is refused by config sync' config_sync_hy2_hop_port_probe
 
 view_nodes_probe() (
     local d="$TMP/view-nodes" out
@@ -1345,13 +1416,18 @@ view_nodes_probe() (
     _press_any_key() { :; }
     jq -n '{id:"node.0123456789abcdef",name:"ENC-62983",protocol:"vless-enc",port:62983,
         link_addr:"203.0.113.1",share_link:"vless://x"}' > "$NODES_DIR/enc.json" || return 1
+    jq -n '{id:"node.1111111111111111",name:"XHTTP-CDN-22222",protocol:"vless-xhttp-cdn",port:22222,
+        link_addr:"cf.example",preferred_addr:"cf.example",preferred_port:443,share_link:"vless://x"}' \
+        > "$NODES_DIR/cdn.json" || return 1
     out=$(printf '0\n' | _view_nodes) || return 1
     [[ "$out" == *"【查看节点】"* ]] || return 1
     [[ "$out" != *"【节点列表】"* ]] || return 1
     [[ "$out" == *"重新生成全部节点链接"* ]] || return 1
-    [[ "$out" == *"node.0123456789abcdef  ENC-62983  vless-enc  203.0.113.1:62983"* ]]
+    [[ "$out" == *"node.0123456789abcdef  ENC-62983  vless-enc  203.0.113.1:62983"* ]] || return 1
+    [[ "$out" == *"cf.example:443"* ]] || return 1
+    [[ "$out" != *"cf.example:22222"* ]]
 )
-check 'node view uses compact rows and exposes regenerate action' view_nodes_probe
+check 'node view uses compact rows, CDN client port, and regenerate action' view_nodes_probe
 
 printf 'node-alignment: %s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
