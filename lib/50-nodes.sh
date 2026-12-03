@@ -4639,8 +4639,8 @@ _sync_all_node_links_from_config_locked() {
 _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入站 1=失败
     local tag="$1"
     local f="$NODES_DIR/${tag}.json"
-    local inb n proto oldport newport newname tmpm newmeta newlink="" dpk="" link_ok=1 enc_stale=0
-    local rmode="" ttag="" trc=0 tport="" old_ttag="" priv old_dec new_dec
+    local inb n proto oldport newport newname tmpm newmeta newlink="" dpk="" dpqv="" link_ok=1 enc_stale=0
+    local rmode="" ttag="" trc=0 tport="" old_ttag="" priv pq_seed old_dec new_dec
     [ -f "$f" ] || return 1
     inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || {
         _warn "同步失败: config.json 读取失败($tag)"
@@ -4680,6 +4680,17 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
                 _warn "config 缺少 Reality privateKey, 拒绝同步($tag)"
                 return 1
             fi
+            pq_seed=$(_config_jq -r --arg t "$tag" \
+                '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.mldsa65Seed // ""' 2>/dev/null)
+            if [ -n "$pq_seed" ]; then
+                if _reality_pq_verify_from_seed "$pq_seed"; then
+                    # shellcheck disable=SC2153
+                    dpqv=$REALITY_DERIVED_PQV
+                else
+                    _warn "无法从 config mldsa65Seed 推导 Verify, 拒绝同步($tag)"
+                    return 1
+                fi
+            fi
             ;;
     esac
 
@@ -4710,7 +4721,8 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
     fi
 
     tmpm=$(mktemp "${f}.sync.XXXXXX") || { _warn "同步失败: 临时文件创建失败($tag)"; return 1; }
-    if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" --arg dpk "$dpk" '
+    if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" \
+        --arg dpk "$dpk" --arg dpqv "$dpqv" '
         ($inb.streamSettings.finalmask.udp // []) as $udp
         | (($udp | map(select((.settings.xd_managed // false) == true)) | first) // ($udp[0] // null)) as $obfs
         | ($inb.streamSettings.finalmask.quicParams // {}) as $quic
@@ -4729,6 +4741,9 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
            then .short_id = $inb.streamSettings.realitySettings.shortIds[0]
            else . end)
         | (if $dpk == "" then . else .public_key = $dpk end)
+        | (if (($proto == "vless-tcp-reality-vision") or ($proto == "vless-xhttp-reality")) then
+              (if $dpqv == "" then del(.mldsa65_verify) else .mldsa65_verify = $dpqv end)
+           else . end)
         | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
         | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)
         | (if (($inb.settings.password // "") == "") then . else .password = $inb.settings.password end)

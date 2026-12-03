@@ -595,6 +595,25 @@ while IFS= read -r command; do
 done < "$TMP/probes"
 check 'PQ only one TLS ping' eq "$ping_count" 1
 check 'PQ one local key command' eq "$key_count" 1
+
+reality_pq_seed_probe() (
+    local seed want_verify
+    seed=$(printf '%043d' 1)
+    want_verify=$(printf '%02603d' 1); want_verify=${want_verify//0/B}
+    _pq_run_bounded() {
+        printf '%s\n' "$*" >> "$TMP/pq-seed-probe"
+        case "$*" in
+            *' mldsa65 -i '*) printf 'Seed: %s\nVerify: %s\n' "$seed" "$want_verify" ;;
+            *) return 99 ;;
+        esac
+    }
+    REALITY_DERIVED_PQV=""
+    _reality_pq_verify_from_seed "$seed" || return 1
+    [ "$REALITY_DERIVED_PQV" = "$want_verify" ] || return 1
+    grep -Fq -- "mldsa65 -i $seed" "$TMP/pq-seed-probe"
+)
+check 'PQ derives verify from server seed' reality_pq_seed_probe
+
 CHAIN_LENGTH=3500
 rc=0; _detect_reality_pq example:443 || rc=$?
 check 'PQ chain threshold is strictly greater than 3500' eq "$rc" 1
@@ -1281,6 +1300,64 @@ config_sync_reality_tunnel_probe() (
         "$NODES_DIR/reality.json" >/dev/null
 )
 check 'Reality tunnel association syncs from config' config_sync_reality_tunnel_probe
+
+config_sync_pq_fixture() {
+    local d="$1" seed="$2" cfg
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-NEW"; return 0; }
+    jq -n '{id:"node.000000000000000d",tag:"rx",name:"RX-443",protocol:"vless-xhttp-reality",port:443,
+        listen:"::",link_addr:"203.0.113.9",uuid:"uuid-old",sni:"old.example",public_key:"PBK-OLD",
+        short_id:"ab",path:"/old",flow:"",mldsa65_verify:"PQV-OLD",
+        share_link:"vless://old?pqv=PQV-OLD"}' > "$NODES_DIR/rx.json" || return 1
+    cfg=$(jq -n --arg seed "$seed" '{
+        inbounds:[{tag:"rx",protocol:"vless",port:443,listen:"::",
+          settings:{clients:[{id:"uuid-new"}]},
+          streamSettings:{security:"reality",network:"xhttp",xhttpSettings:{path:"/new"},
+            realitySettings:({privateKey:"PRIV",serverNames:["new.example"],shortIds:["cd"],target:"new.example:443"}
+              + (if $seed == "" then {} else {mldsa65Seed:$seed} end))}}]}') || return 1
+    _config_write_merged "$cfg"
+}
+
+config_sync_pq_seed_change_probe() (
+    config_sync_pq_fixture "$TMP/config-sync-pq-change" "SEED-NEW" || return 1
+    _reality_pq_verify_from_seed() {
+        printf '%s' "$1" > "$TMP/pq-seed-called"
+        REALITY_DERIVED_PQV="PQV-NEW"
+        return 0
+    }
+    _sync_all_node_links_from_config || return 1
+    [ "$(cat "$TMP/pq-seed-called")" = "SEED-NEW" ] || return 1
+    jq -e '.mldsa65_verify == "PQV-NEW"
+        and (.share_link | contains("pqv=PQV-NEW") and (contains("pqv=PQV-OLD") | not))' \
+        "$NODES_DIR/rx.json" >/dev/null
+)
+check 'config sync derives Reality verify from mldsa65Seed' config_sync_pq_seed_change_probe
+
+config_sync_pq_seed_delete_probe() (
+    config_sync_pq_fixture "$TMP/config-sync-pq-delete" "" || return 1
+    _reality_pq_verify_from_seed() { printf called > "$TMP/pq-seed-unexpected"; return 0; }
+    _sync_all_node_links_from_config || return 1
+    [ ! -e "$TMP/pq-seed-unexpected" ] || return 1
+    jq -e '((has("mldsa65_verify") | not) and (.share_link | contains("pqv=") | not))' \
+        "$NODES_DIR/rx.json" >/dev/null
+)
+check 'config sync removes Reality verify when mldsa65Seed is absent' config_sync_pq_seed_delete_probe
+
+config_sync_pq_seed_failure_probe() (
+    local before out rc
+    config_sync_pq_fixture "$TMP/config-sync-pq-fail" "SEED-BAD" || return 1
+    _reality_pq_verify_from_seed() { return 1; }
+    _warn() { printf '%s\n' "$*"; }
+    before=$(cat "$NODES_DIR/rx.json") || return 1
+    out=$(_sync_all_node_links_from_config 2>&1) && rc=0 || rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    [[ "$out" == *"mldsa65Seed"* ]] || return 1
+    [ "$(cat "$NODES_DIR/rx.json")" = "$before" ]
+)
+check 'config sync refuses when Reality verify cannot be derived' config_sync_pq_seed_failure_probe
 
 config_sync_reality_pubkey_failure_probe() (
     local d="$TMP/config-sync-pbk-fail" before out rc

@@ -135,3 +135,22 @@ _detect_reality_pq() {
 }
 
 # seed仅由50-nodes模板jq注入服务端；客户端verify/pqv由50-nodes导出，不在本模块写配置。
+
+# 从服务端 Seed 推导客户端 Verify；成功时写入 REALITY_DERIVED_PQV。
+REALITY_DERIVED_PQV=""
+_reality_pq_verify_from_seed() {
+    local seed="$1" out out_seed verify rc=0
+    REALITY_DERIVED_PQV=""
+    [ -n "$seed" ] || return 1
+    [ -x "$XRAY_BIN" ] || return 1
+    out=$(_pq_run_bounded 15 env XRAY_LOCATION_ASSET= "$XRAY_BIN" mldsa65 -i "$seed" 2>/dev/null) || rc=$?
+    [ "$rc" -eq 0 ] && [ -n "$out" ] || return 1
+    out_seed=$(_pq_field "$out" seed) || return 1
+    [ "$out_seed" = "$seed" ] || return 1
+    verify=$(_pq_field "$out" verify) || return 1
+    local rawurl_re='^[A-Za-z0-9_-]+$'
+    [ "${#verify}" -eq 2603 ] && [[ "$verify" =~ $rawurl_re ]] || return 1
+    # shellcheck disable=SC2034
+    REALITY_DERIVED_PQV="$verify"
+    return 0
+}
