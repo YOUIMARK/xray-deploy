@@ -1770,7 +1770,7 @@ _gen_free_tunnel_port() {
 
 # 取入站 network(模板把 network 放在 settings 下; 兼容顶层写法), 缺失时输出空。
 _inbound_network() {
-    _config_jq -r --arg t "$1" '.inbounds[]? | select(.tag == $t) | (.settings.allowedNetwork // "")' 2>/dev/null
+    _config_jq -r --arg t "$1" '.inbounds[]? | select(.tag == $t) | (.settings.network // "")' 2>/dev/null
 }
 
 # 检查端口是否已存在于配置
@@ -1830,7 +1830,7 @@ _xray_udp_port_ranges() {
             or (((.protocol // "") == "dokodemo-door" or (.protocol // "") == "tunnel")
                 and (((.settings.allowedNetwork // "tcp") | tostring) | test("udp")))
             or ((.protocol // "") == "shadowsocks"
-                and (((.settings.allowedNetwork // "tcp") | tostring) | test("udp")))
+                and (((.settings.network // "tcp") | tostring) | test("udp")))
           )
         | (.port | tostring) | split(",")[]
         | if test("^[0-9]+-[0-9]+$") then sub("-"; ":")
@@ -2905,27 +2905,32 @@ _auto_migrate_tunnel_tags_locked() {
         fi
         [ "${mact[$i]}" = "missing" ] && _warn "tunnel 关联失效(入站已不存在), 保留原记录交由 [18] 协调: ${mtag[$i]}"
     done
-    if ! _mutate_config --argjson pairs "$pairs" '
-        def _tnew($t): ($pairs | map(select(.[0] == $t) | .[1]) | first // $t);
-        .inbounds |= map(
-            if .protocol == "tunnel" then
-                (.settings |= (
-                    (if has("address") and ((has("rewriteAddress") | not)) then . + {rewriteAddress: .address} else . end)
-                    | (if has("port") and ((has("rewritePort") | not)) then . + {rewritePort: .port} else . end)
-                    | (if has("network") and ((has("allowedNetwork") | not)) then . + {allowedNetwork: .network} else . end)
-                    | del(.network, .address, .port)
-                ))
-                | .tag = _tnew(.tag)
-            else . end)
-                  | if .routing.rules then
-                      .routing.rules |= map(
-                        if .inboundTag == null then .
-                        elif (.inboundTag | type) == "array" then .inboundTag |= map(_tnew(.))
-                        elif (.inboundTag | type) == "string" then .inboundTag |= (split(",") | map(_tnew(.)) | join(","))
-                        else . end)
-                    else . end'; then
-        _error "tunnel 迁移失败, config 未变更"
-        return 1
+    local cfg_changed=0
+    [ "$legacy_fields" -gt 0 ] && cfg_changed=1
+    [ "$pairs" != "[]" ] && cfg_changed=1
+    if [ "$cfg_changed" = "1" ]; then
+        if ! _mutate_config --argjson pairs "$pairs" '
+            def _tnew($t): ($pairs | map(select(.[0] == $t) | .[1]) | first // $t);
+            .inbounds |= map(
+                if .protocol == "tunnel" then
+                    (.settings |= (
+                        (if has("address") and ((has("rewriteAddress") | not)) then . + {rewriteAddress: .address} else . end)
+                        | (if has("port") and ((has("rewritePort") | not)) then . + {rewritePort: .port} else . end)
+                        | (if has("network") and ((has("allowedNetwork") | not)) then . + {allowedNetwork: .network} else . end)
+                        | del(.network, .address, .port)
+                    ))
+                    | .tag = _tnew(.tag)
+                else . end)
+                      | if .routing.rules then
+                          .routing.rules |= map(
+                            if .inboundTag == null then .
+                            elif (.inboundTag | type) == "array" then .inboundTag |= map(_tnew(.))
+                            elif (.inboundTag | type) == "string" then .inboundTag |= (split(",") | map(_tnew(.)) | join(","))
+                            else . end)
+                        else . end'; then
+            _error "tunnel 迁移失败, config 未变更"
+            return 1
+        fi
     fi
     for i in "${!mact[@]}"; do
         [ "${mact[$i]}" = "rename" ] || [ "${mact[$i]}" = "adopted" ] || continue
@@ -2934,7 +2939,7 @@ _auto_migrate_tunnel_tags_locked() {
             rc=1
         fi
     done
-    _info "已迁移 Reality tunnel tag 为 reality-tunnel-node.<id> 命名"
+    [ "$cfg_changed" = "1" ] && _info "已迁移 Reality tunnel tag 为 reality-tunnel-node.<id> 命名"
     return "$rc"
 }
 
@@ -3036,7 +3041,8 @@ _node_drift_count() {
 RECONCILE_LINK_STALE=0
 
 _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接的节点
-    local tag="$1" f="$NODES_DIR/${tag}.json" inb proto oldport newport newname tmpm newmeta newlink="" rmode ttag trc tport
+    local tag="$1"
+    local f="$NODES_DIR/${tag}.json" inb proto oldport newport newname tmpm newmeta newlink="" rmode ttag trc tport
     inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)] | .[0]' 2>/dev/null) || \
         { _warn "协调失败: config 读取失败($tag)"; return 1; }
     if [ -z "$inb" ] || [ "$inb" = "null" ]; then
@@ -3087,7 +3093,7 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
     esac
     local link_ok=1
     if [ "$proto" = "hysteria2" ]; then
-        newmeta=$(_hy2_gen_newmeta "$tmpm" "" "") || { newmeta=$(cat "$tmpm" 2>/dev/null); link_ok=0; }
+        newmeta=$(_hy2_gen_newmeta "$tmpm" "$(cat "$tmpm")") || { newmeta=$(cat "$tmpm" 2>/dev/null); link_ok=0; }
     else
         newlink=$(_rebuild_link_for_meta "$tmpm" "$proto" "$oldport" "$newport") || newlink=""
         if [ -n "$newlink" ]; then
@@ -5482,8 +5488,21 @@ _port_txn_build_newmeta() {
 _rebuild_link_for_meta() {   # <tmp_meta> <proto> <oldport> <newport>
     local tmpm="$1" proto="$2" oldport="$3" newport="$4" newlink=""
     case "$proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            newlink=$(_rebuild_reality_link "$tmpm") || return 1
+            ;;
         vless-enc) newlink=$(_rebuild_vless_enc_link "$tmpm") || return 1 ;;
         vless-xhttp-cdn|vless-ws-cdn) newlink=$(_rebuild_cdn_link "$tmpm") || return 1 ;;
+        shadowsocks)
+            local ss_method ss_pass ss_addr ss_name ss_b64
+            ss_method=$(jq -r '.method // empty' "$tmpm") || return 1
+            ss_pass=$(jq -r '.password // empty' "$tmpm") || return 1
+            ss_addr=$(jq -r '.link_addr // empty' "$tmpm") || return 1
+            ss_name=$(jq -r '.name // empty' "$tmpm") || return 1
+            [ -n "$ss_method" ] && [ -n "$ss_addr" ] || return 1
+            ss_b64=$(printf '%s' "${ss_method}:${ss_pass}" | base64 | tr -d '\n=' | tr '+/' '-_')
+            newlink="ss://${ss_b64}@$(_link_host "$ss_addr"):${newport}#$(_url_encode "$ss_name")"
+            ;;
         socks)
             local s_user s_pass s_addr s_name
             s_user=$(jq -r '.username // empty' "$tmpm") || return 1

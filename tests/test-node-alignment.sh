@@ -149,17 +149,17 @@ hop_ranges_invalid_value_fail_closed() (
 )
 check 'invalid hop_ranges value is treated as unreadable (fail-closed)' hop_ranges_invalid_value_fail_closed
 
-# SS 的 network 使用正式 allowedNetwork 字段; 旧字段和顶层写法不再参与判定。
+# SS 的 network 使用 settings.network; allowedNetwork 属于 tunnel/dokodemo, 顶层写法不参与判定。
 inbound_network_probe() (
     local dir="$TMP/net-probe"
     CONFIG_DIR="$dir/confs" BACKUP_DIR="$dir/backup" STATE_DIR="$dir/state"
     rm -rf "$dir"; mkdir -p "$CONFIG_DIR" "$BACKUP_DIR" "$STATE_DIR"
     eval "$actual_config_jq"
     _config_write_merged '{"inbounds":[
-        {"tag":"ss-tcp","protocol":"shadowsocks","port":1,"settings":{"allowedNetwork":"tcp"}},
-        {"tag":"ss-udp","protocol":"shadowsocks","port":2,"settings":{"allowedNetwork":"tcp,udp"}},
+        {"tag":"ss-tcp","protocol":"shadowsocks","port":1,"settings":{"network":"tcp"}},
+        {"tag":"ss-udp","protocol":"shadowsocks","port":2,"settings":{"network":"tcp,udp"}},
         {"tag":"ss-none","protocol":"shadowsocks","port":3,"settings":{}},
-        {"tag":"ss-legacy","protocol":"shadowsocks","port":4,"settings":{"network":"udp"}},
+        {"tag":"ss-legacy","protocol":"shadowsocks","port":4,"settings":{"allowedNetwork":"udp"}},
         {"tag":"ss-top","protocol":"shadowsocks","port":5,"network":"udp"}]}' >/dev/null || return 1
     [ "$(_inbound_network ss-tcp)" = "tcp" ] || return 1
     [ "$(_inbound_network ss-udp)" = "tcp,udp" ] || return 1
@@ -168,7 +168,7 @@ inbound_network_probe() (
     [ -z "$(_inbound_network ss-top)" ] || return 1
     [ -z "$(_inbound_network missing)" ]
 )
-check 'inbound network reads settings.allowedNetwork only' inbound_network_probe
+check 'inbound network reads settings.network only' inbound_network_probe
 
 # 跳跃冲突用的 UDP 入站枚举必须覆盖真实 config 能力, 端口范围也要展开。
 udp_port_ranges_probe() (
@@ -178,8 +178,8 @@ udp_port_ranges_probe() (
     eval "$actual_config_jq"
     _config_write_merged '{"inbounds":[
         {"tag":"hy2","protocol":"hysteria","port":443},
-        {"tag":"ss-udp","protocol":"shadowsocks","port":8443,"settings":{"allowedNetwork":"tcp,udp"}},
-        {"tag":"ss-tcp","protocol":"shadowsocks","port":9443,"settings":{"allowedNetwork":"tcp"}},
+        {"tag":"ss-udp","protocol":"shadowsocks","port":8443,"settings":{"network":"tcp,udp"}},
+        {"tag":"ss-tcp","protocol":"shadowsocks","port":9443,"settings":{"network":"tcp"}},
         {"tag":"wg","protocol":"wireguard","port":"51820-51821"},
         {"tag":"socks","protocol":"socks","port":1080,"settings":{"udp":true}},
         {"tag":"vless","protocol":"vless","port":12345}]}' >/dev/null || return 1
@@ -1350,6 +1350,63 @@ reconcile_probe() (
     return 0
 )
 check 'reconcile backfills facts from config and rebuilds the share link' reconcile_probe
+
+# 协调后分享链接必须反映 config 里的新凭据: SS 换 method/password、Reality 换 UUID/SNI、Hy2 换 auth。
+reconcile_link_protocols_probe() (
+    local d="$TMP/reconcile-links" ss_link want_ss r_link h_link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+         "settings":{"method":"aes-256-gcm","password":"newpw"}},
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"new-uuid"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"serverNames":["site.example"],"target":"site.example:443"}}},
+        {"tag":"xd-hy2-8443","protocol":"hysteria","port":8443,"listen":"::",
+         "settings":{"version":2,"clients":[{"auth":"new-auth"}]}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000001","tag":"xd-ss-8443","protocol":"shadowsocks","port":8443,"listen":"::",
+        "method":"aes-128-gcm","password":"oldpw","link_addr":"edge.example","name":"SS-8443",
+        "share_link":"ss://old"}' > "$NODES_DIR/xd-ss-8443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000002","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"old-uuid","sni":"old.example","public_key":"PK","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000003","tag":"xd-hy2-8443","protocol":"hysteria2","port":8443,"listen":"::",
+        "auth":"old-auth","congestion":"bbr","link_addr":"edge.example","name":"H-8443",
+        "share_link":"hy2://old"}' > "$NODES_DIR/xd-hy2-8443.json" || return 1
+    _reconcile_node_locked xd-ss-8443 || return 1
+    _reconcile_node_locked xd-reality-vision-443 || return 1
+    _reconcile_node_locked xd-hy2-8443 || return 1
+    ss_link=$(jq -r '.share_link' "$NODES_DIR/xd-ss-8443.json")
+    want_ss="ss://$(printf '%s' 'aes-256-gcm:newpw' | base64 | tr -d '\n=' | tr '+/' '-_')@edge.example:8443#SS-8443"
+    [ "$ss_link" = "$want_ss" ] || return 1
+    r_link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")
+    [[ "$r_link" == *"new-uuid"* ]] || return 1
+    [[ "$r_link" == *"sni=site.example"* ]] || return 1
+    h_link=$(jq -r '.share_link' "$NODES_DIR/xd-hy2-8443.json")
+    [[ "$h_link" == *"$(_url_encode 'new-auth')"* ]] || return 1
+    [[ "$h_link" != *"old-auth"* ]]
+)
+check 'reconcile rebuilds protocol-specific links from config credentials' reconcile_link_protocols_probe
+
+# 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
+tunnel_migration_missing_noop_probe() (
+    local d="$TMP/tunnel-migration-noop"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _config_write_merged '{"inbounds":[]}' || return 1
+    printf '%s\n' '{"id":"node.0123456789abcdef","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "reality_mode":"tunnel","tunnel_tag":"Tunnel-gone.example-10443-443","tunnel_port":10443}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    _mutate_config() { printf 'mutated\n' >> "$d/mutated"; return 0; }
+    _auto_migrate_tunnel_tags || return 1
+    [ ! -e "$d/mutated" ] || return 1
+    [ "$(jq -r '.tunnel_tag' "$NODES_DIR/xd-reality-vision-443.json")" = "Tunnel-gone.example-10443-443" ]
+)
+check 'startup migration skips config write when only missing tunnels remain' tunnel_migration_missing_noop_probe
 
 reconcile_missing_probe() (
     local d="$TMP/reconcile-missing" reasons
