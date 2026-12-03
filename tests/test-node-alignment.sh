@@ -1485,6 +1485,45 @@ reconcile_xhttp_path_shortid_probe() (
 )
 check 'reconcile syncs XHTTP path and Reality shortId' reconcile_xhttp_path_shortid_probe
 
+# 换私钥后旧公钥必须被发现并回灌, 否则客户端 pbk 与服务端不匹配。
+reconcile_reality_pubkey_probe() (
+    local d="$TMP/reconcile-pbk" link
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK-$1"; return 0; }
+    _config_write_merged '{"inbounds":[
+        {"tag":"xd-reality-vision-443","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"u-1"}]},
+         "streamSettings":{"security":"reality","network":"raw",
+           "realitySettings":{"privateKey":"PRIV-TCP","serverNames":["site.example"],
+             "shortIds":["ab"],"target":"site.example:443"}}},
+        {"tag":"xd-reality-xhttp-8443","protocol":"vless","port":8443,"listen":"::",
+         "settings":{"clients":[{"id":"u-2"}]},
+         "streamSettings":{"security":"reality","network":"xhttp","xhttpSettings":{"path":"/p"},
+           "realitySettings":{"privateKey":"PRIV-XHTTP","serverNames":["site2.example"],
+             "shortIds":["cd"],"target":"site2.example:443"}}}]}' || return 1
+    printf '%s\n' '{"id":"node.0000000000000008","tag":"xd-reality-vision-443","protocol":"vless-tcp-reality-vision",
+        "port":443,"listen":"::","uuid":"u-1","sni":"site.example","public_key":"OLD","short_id":"ab",
+        "link_addr":"edge.example","name":"R-443","reality_mode":"direct","share_link":"vless://old"}' \
+        > "$NODES_DIR/xd-reality-vision-443.json" || return 1
+    printf '%s\n' '{"id":"node.0000000000000009","tag":"xd-reality-xhttp-8443","protocol":"vless-xhttp-reality",
+        "port":8443,"listen":"::","uuid":"u-2","sni":"site2.example","public_key":"OLD2","short_id":"cd",
+        "path":"/p","link_addr":"edge.example","name":"RX-8443","reality_mode":"direct",
+        "share_link":"vless://old2"}' > "$NODES_DIR/xd-reality-xhttp-8443.json" || return 1
+    [[ "$(_node_drift_reasons xd-reality-vision-443)" == *"公钥不一致"* ]] || return 1
+    [[ "$(_node_drift_reasons xd-reality-xhttp-8443)" == *"公钥不一致"* ]] || return 1
+    _reconcile_node_locked xd-reality-vision-443 || return 1
+    _reconcile_node_locked xd-reality-xhttp-8443 || return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-vision-443.json")" = "PBK-PRIV-TCP" ] || return 1
+    [ "$(jq -r '.public_key' "$NODES_DIR/xd-reality-xhttp-8443.json")" = "PBK-PRIV-XHTTP" ] || return 1
+    [ -z "$(_node_drift_reasons xd-reality-vision-443)" ] || return 1
+    [ -z "$(_node_drift_reasons xd-reality-xhttp-8443)" ] || return 1
+    link=$(jq -r '.share_link' "$NODES_DIR/xd-reality-vision-443.json")
+    [[ "$link" == *"pbk=PBK-PRIV-TCP"* ]]
+)
+check 'reconcile re-derives Reality public key from privateKey' reconcile_reality_pubkey_probe
+
 # 只有"入站已不存在"的 tunnel 关联时不得改 config(否则每次启动都无谓写入并重启)。
 tunnel_migration_missing_noop_probe() (
     local d="$TMP/tunnel-migration-noop"

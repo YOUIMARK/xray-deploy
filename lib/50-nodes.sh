@@ -1897,6 +1897,31 @@ _generate_reality_keys() {
     _info "Reality 密钥已生成 (PrivateKey: ${REALITY_PRIVATE_KEY:0:8}...)"
 }
 
+# 从私钥推导公钥(x25519 -i); 成功时把结果写入 REALITY_DERIVED_PK, 失败返回 1。
+# 用全局输出而非 stdout: 调用点不在 $(...) 子 shell 里, 按私钥的缓存才能跨调用生效。
+declare -A _REALITY_PK_CACHE=()
+REALITY_DERIVED_PK=""
+_reality_public_from_private() {
+    local priv="$1" out pk
+    REALITY_DERIVED_PK=""
+    [ -n "$priv" ] || return 1
+    if [ -n "${_REALITY_PK_CACHE[$priv]+x}" ]; then
+        pk=${_REALITY_PK_CACHE[$priv]}
+        [ -n "$pk" ] || return 1
+        REALITY_DERIVED_PK="$pk"
+        return 0
+    fi
+    _REALITY_PK_CACHE[$priv]=""
+    [ -n "$XRAY_BIN" ] && [ -x "$XRAY_BIN" ] || return 1
+    out=$(XRAY_LOCATION_ASSET='' "$XRAY_BIN" x25519 -i "$priv" 2>/dev/null) || return 1
+    # 26.x 输出标签是 "Password (PublicKey):"; 旧版是 "PublicKey:"。
+    pk=$(printf '%s\n' "$out" | awk -F': ' '/PublicKey/ {print $2}')
+    [ -n "$pk" ] || return 1
+    _REALITY_PK_CACHE[$priv]="$pk"
+    REALITY_DERIVED_PK="$pk"
+    return 0
+}
+
 # 模板占位符读取 R_* 全局并用 jq 输出合法JSON；未知占位符不应进入核心。
 _render_template() {
     local tpl="$1" content
@@ -2956,7 +2981,7 @@ _drift_cmp() {   # <meta_file> <inbound_json> <label> <meta_expr> <inbound_expr>
 _node_drift_reasons() {
     local tag="$1"
     local f="$NODES_DIR/${tag}.json" inb n
-    local meta_proto cfg_proto rmode trc ttag mttag tport mtp
+    local meta_proto cfg_proto rmode trc ttag mttag tport mtp priv dpk mpk
     [ -f "$f" ] || { printf '元数据缺失\n'; return 0; }
     if ! jq -e 'type == "object" and (.protocol | type == "string" and length > 0)' "$f" >/dev/null 2>&1; then
         printf '元数据损坏或缺少 protocol\n'
@@ -2983,6 +3008,13 @@ _node_drift_reasons() {
         vless-tcp-reality-vision|vless-xhttp-reality)
             _drift_cmp "$f" "$inb" '伪装域名' '.sni // ""' '.inb.streamSettings.realitySettings.serverNames[0] // ""'
             _drift_cmp "$f" "$inb" 'ShortID' '.short_id // ""' '.inb.streamSettings.realitySettings.shortIds[0] // ""'
+            # 私钥换掉后旧公钥会让客户端连不上; 推导失败(核心不可用)时按未知处理, 不误报。
+            priv=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
+            if _reality_public_from_private "$priv"; then
+                dpk=$REALITY_DERIVED_PK
+                mpk=$(jq -r '.public_key // ""' "$f" 2>/dev/null)
+                [ "$mpk" = "$dpk" ] || printf '公钥不一致(元数据=%s / 配置推导=%s)\n' "${mpk:-空}" "$dpk"
+            fi
             rmode=$(_reality_node_mode "$tag")
             [ "$(jq -r '.reality_mode // ""' "$f" 2>/dev/null)" = "$rmode" ] || \
                 printf 'Reality模式不一致(元数据=%s / 配置=%s)\n' "$(jq -r '.reality_mode // "空"' "$f" 2>/dev/null)" "$rmode"
@@ -3064,11 +3096,21 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
     fi
     inb=$(jq -c '.[0]' <<< "$inb")
     proto=$(_detect_inbound_protocol "$tag")
+    # 私钥被换过时元数据里的公钥已失效; 能从 config 推导就用新值回灌。
+    local dpk=""
+    case "$proto" in
+        vless-tcp-reality-vision|vless-xhttp-reality)
+            local _priv
+            _priv=$(_config_jq -r --arg t "$tag" \
+                '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
+            if _reality_public_from_private "$_priv"; then dpk=$REALITY_DERIVED_PK; fi
+            ;;
+    esac
     oldport=$(jq -r '.port // 0' "$f" 2>/dev/null)
     newport=$(jq -rn --argjson inb "$inb" '$inb.port // 0')
     newname=$(_rename_node_with_port "$(jq -r '.name // empty' "$f")" "$oldport" "$newport")
     tmpm=$(mktemp "${f}.reconcile.XXXXXX") || { _warn "协调失败: 临时文件创建失败($tag)"; return 1; }
-    if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" '
+    if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" --arg dpk "$dpk" '
         .protocol = $proto
         | .port = $p
         | .name = $n
@@ -3076,6 +3118,7 @@ _reconcile_node_locked() {   # <tag>; RECONCILE_LINK_STALE 计数未重建链接
         | (if (($inb.settings.clients[0].id // "") == "") then . else .uuid = $inb.settings.clients[0].id end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
         | (if (($inb.streamSettings.realitySettings.shortIds[0] // "") == "") then . else .short_id = $inb.streamSettings.realitySettings.shortIds[0] end)
+        | (if $dpk == "" then . else .public_key = $dpk end)
         | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
         | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)
         | (if (($inb.settings.password // "") == "") then . else .password = $inb.settings.password end)
