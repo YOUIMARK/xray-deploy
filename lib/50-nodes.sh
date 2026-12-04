@@ -205,6 +205,21 @@ XD_MASQ_JQ_SET='(.inbounds[] | select(.tag == $t) | .streamSettings.hysteriaSett
 # 该段不存在(官方 docs: 不填为默认的 404 页面), 少一个形态就少一处"两个值表达同一件事"。
 XD_MASQ_JQ_CLEAR='del(.inbounds[] | select(.tag == $t) | .streamSettings.hysteriaSettings.masquerade)'
 
+# 伪装对象 -> 一句话描述。单节点与批量菜单共用同一段 jq, 避免两处解释漂移。
+readonly HY2_MASQ_DESC_JQ='if ($m | type) != "object" then "默认 404 页面"
+  else
+    (($m.type // "") | tostring | ascii_downcase) as $ty
+    | if $ty == "" or $ty == "404" then "默认 404 页面"
+      elif $ty == "file" then "文件伪装: \($m.dir // "")"
+      elif $ty == "proxy" then "反向代理: \($m.url // "")"
+           + (if ($m.rewriteHost // false) then " (改写 Host)" else "" end)
+           + (if ($m.insecure // false) then " (跳过证书校验)" else "" end)
+           + (if ($m.xForwarded // false) then " (X-Forwarded)" else "" end)
+      elif $ty == "string" then "固定字符串: \(($m.content // "") | length) 字符, HTTP \(if (($m.statusCode // 0) | tostring) != "0" then (($m.statusCode) | tostring) else "200" end)"
+           + (if (($m.headers // {}) | length) > 0 then ", \((($m.headers) | length) | tostring) 个响应头" else "" end)
+      else "未知类型 \($ty) —— 核心会拒绝启动, 请改正或改回默认 404" end
+  end'
+
 # 禁用端口跳跃时删除的 hop 字段集合(唯一真相)。
 XD_HOP_JQ_DEL_FIELDS='del(.hop_ranges)'
 
@@ -229,19 +244,24 @@ _hy2_masq_desc() {
     _config_present || return 0
     _config_jq -r --arg t "$tag" '
         (.inbounds[]? | select(.tag == $t) | .streamSettings.hysteriaSettings.masquerade) as $m
-        | if ($m | type) != "object" then "默认 404 页面"
-          else
-            (($m.type // "") | tostring | ascii_downcase) as $ty
-            | if $ty == "" or $ty == "404" then "默认 404 页面"
-              elif $ty == "file" then "文件伪装: \($m.dir // "")"
-              elif $ty == "proxy" then "反向代理: \($m.url // "")"
-                   + (if ($m.rewriteHost // false) then " (改写 Host)" else "" end)
-                   + (if ($m.insecure // false) then " (跳过证书校验)" else "" end)
-                   + (if ($m.xForwarded // false) then " (X-Forwarded)" else "" end)
-              elif $ty == "string" then "固定字符串: \(($m.content // "") | length) 字符, HTTP \(if (($m.statusCode // 0) | tostring) != "0" then (($m.statusCode) | tostring) else "200" end)"
-                   + (if (($m.headers // {}) | length) > 0 then ", \((($m.headers) | length) | tostring) 个响应头" else "" end)
-              else "未知类型 \($ty) —— 核心会拒绝启动, 请改正或改回默认 404" end
-          end' 2>/dev/null
+        | '"$HY2_MASQ_DESC_JQ" 2>/dev/null
+}
+
+# 批量版本: 一次读取全部 tag 的伪装描述, 供节点选择菜单使用。
+_hy2_masq_desc_rows() {
+    [ "$#" -gt 0 ] || return 0
+    _config_present || return 0
+    local merged
+    merged=$(_config_merged) || return 1
+    printf '%s' "$merged" | jq -r --args '
+        ($ARGS.positional | map({key: ., value: true}) | from_entries) as $wanted
+        | .inbounds[]?
+        | select($wanted[.tag] == true)
+        | .tag as $tag
+        | (.streamSettings.hysteriaSettings.masquerade) as $m
+        | [ $tag, ('"$HY2_MASQ_DESC_JQ"') ]
+        | join("\u001f") + "\u001fEND"
+    ' "$@" 2>/dev/null
 }
 
 # 输入校验返回空串或原因；非法输入不返回失败码，避免交互 set -e 误退。
@@ -2471,6 +2491,69 @@ _node_count() {
         [ -f "$f" ] && n=$((n+1))
     done
     echo "$n"
+}
+
+# 一次 jq 读取全部节点元数据, 供列表/选择路径使用。
+# 输出字段以 US(\x1f) 分隔, 行尾 END; 调用方必须校验 END, 不匹配时回退逐文件。
+# 参数: [hysteria2|reality] — reality 匹配 protocol 含 reality 的所有变体。
+_node_rows() {
+    local want="${1:-}" f row rc=0
+    local -a files=()
+    [ -d "$NODES_DIR" ] || return 0
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] && files+=("$f")
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    local filter='
+        def text:
+            (if . == null then "" else tostring end)
+            | gsub("\n"; " ") | gsub("\r"; " ") | gsub("\t"; " ") | gsub("\u001f"; " ");
+        select(
+            $want == ""
+            or ($want == "reality" and ((.protocol // "") | contains("reality")))
+            or ((.protocol // "") == $want)
+        )
+        | [
+            (input_filename | split("/") | last | split("\\") | last | sub("\\.json$"; "")),
+            (.id // "" | text),
+            (.name // .tag // "" | text),
+            (.protocol // "" | text),
+            (.port // "" | text),
+            (.listen // "::" | text),
+            (.link_addr // "" | text),
+            (.preferred_port // "443" | text),
+            (.preferred_addr // .link_addr // "" | text),
+            (.auth // "" | text),
+            (.congestion // "" | text),
+            (.brutal_up // "" | text),
+            (.brutal_down // "" | text),
+            (.obfs_type // "" | text),
+            (.hop_ranges // "" | text),
+            (.sni // "" | text)
+        ]
+        | join("\u001f") + "\u001fEND\n"
+    '
+    if jq -j --arg want "$want" "$filter" "${files[@]}" 2>/dev/null; then
+        return 0
+    fi
+    # 单文件损坏时批量 jq 整批失败; 逐文件回退, 保留一行占位以维持选择序号稳定。
+    local i t
+    for f in "${files[@]}"; do
+        if row=$(jq -j --arg want "$want" "$filter" "$f" 2>/dev/null); then
+            [ -z "$row" ] || printf '%s\n' "$row"
+        else
+            t=$(basename "$f" .json)
+            _warn "节点元数据无法解析: $t"
+            rc=1
+            # 协议过滤时无法判断损坏文件属于哪种节点, 按旧行为跳过;
+            # 无过滤列表保留占位行, 维持用户看到的序号与文件一一对应。
+            [ -z "$want" ] || continue
+            printf '%s' "$t"
+            for ((i = 0; i < 15; i++)); do printf '\037?'; done
+            printf '\037END\n'
+        fi
+    done
+    return "$rc"
 }
 
 # 删除确认在锁外，锁内比较 _node_identity；防止删除被并发替换的同tag节点。
@@ -4737,9 +4820,10 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
                | .flow = (if $clientFlow != "" then $clientFlow else $defaultFlow end))
            else . end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
-        | (if (($inb.streamSettings.realitySettings.shortIds // []) | length) > 0
-           then .short_id = $inb.streamSettings.realitySettings.shortIds[0]
-           else . end)
+        | (if ($proto | contains("reality")) then
+              # config 是唯一真相: shortIds 缺失/空数组都清除旧值, 空 shortId 仍可重建链接。
+              .short_id = (($inb.streamSettings.realitySettings.shortIds // [])[0] // "")
+           else del(.short_id) end)
         | (if $dpk == "" then . else .public_key = $dpk end)
         | (if (($proto == "vless-tcp-reality-vision") or ($proto == "vless-xhttp-reality")) then
               (if $dpqv == "" then del(.mldsa65_verify) else .mldsa65_verify = $dpqv end)
@@ -4852,7 +4936,8 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
 # 查看节点；[r] 按 config.json 同步元数据并重建分享链接。
 # ---------------------------------------------------------------------------
 _view_nodes() {
-    local f name proto port addr node_id choice idx count
+    local f tag name proto port addr node_id choice idx count
+    local listen link_addr pref_port pref_addr auth cc up down obfs hop sni end
     local -a files=()
     clear
     count=$(_node_count)
@@ -4864,25 +4949,28 @@ _view_nodes() {
     fi
     echo
     local i=1
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        files+=("$f")
-        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
-        name=$(jq -r '.name // "—"' "$f" 2>/dev/null)
-        proto=$(jq -r '.protocol // "—"' "$f" 2>/dev/null)
+    # shellcheck disable=SC2034  # 固定 17 列; 列表只消费展示需要的字段
+    while IFS=$'\x1f' read -r tag node_id name proto port listen link_addr \
+        pref_port pref_addr auth cc up down obfs hop sni end; do
+        [ "$end" = "END" ] || { _warn "节点元数据行格式异常, 已跳过: ${tag:-?}"; continue; }
+        files+=("$NODES_DIR/${tag}.json")
         case "$proto" in
             *-cdn)
-                port=$(jq -r '.preferred_port // "443"' "$f" 2>/dev/null)
-                addr=$(jq -r '.preferred_addr // .link_addr // "—"' "$f" 2>/dev/null)
+                port="$pref_port"
+                addr="$pref_addr"
                 ;;
             *)
-                port=$(jq -r '.port // "—"' "$f" 2>/dev/null)
-                addr=$(jq -r '.link_addr // "—"' "$f" 2>/dev/null)
+                addr="$link_addr"
                 ;;
         esac
+        [ -n "$node_id" ] || node_id="—"
+        [ -n "$name" ] || name="$tag"
+        [ -n "$proto" ] || proto="—"
+        [ -n "$port" ] || port="—"
+        [ -n "$addr" ] || addr="—"
         printf "  ${GREEN}[%d]${NC} %s  %s  %s  %s:%s\n" "$i" "$node_id" "$name" "$proto" "$addr" "$port"
         i=$((i+1))
-    done
+    done < <(_node_rows)
     echo
     echo -e "  ${GREEN}[r]${NC} 重新生成全部节点链接"
     echo
@@ -4937,16 +5025,15 @@ _delete_node() {
     local count; count=$(_node_count)
     [ "$count" -eq 0 ] && { _warn "暂无节点"; _press_any_key; return; }
     echo; echo -e "  ${CYAN}【删除节点】${NC}"
-    local tags=() i=1
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        local tag name node_id
-        tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
-        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
+    local tags=() i=1 tag name node_id rest
+    while IFS=$'\x1f' read -r tag node_id name rest; do
+        [[ "$rest" == *$'\x1fEND' ]] || { _warn "节点元数据行格式异常, 已跳过: ${tag:-?}"; continue; }
         tags+=("$tag")
+        [ -n "$node_id" ] || node_id="—"
+        [ -n "$name" ] || name="$tag"
         printf "  ${GREEN}[%d]${NC} %-21s %s\n" "$i" "${node_id}" "$name"
         i=$((i+1))
-    done
+    done < <(_node_rows)
     echo -e "  ${RED}[a]${NC} ${RED}全部删除${NC} | 多选: 逗号分隔(如1,3)"
     echo -e "  ${GREEN}[0]${NC} 返回"
     read -rp "  选择: " choice
@@ -5737,13 +5824,15 @@ _modify_port() {
     else
         local count; count=$(_node_count)
         [ "$count" -eq 0 ] && { _warn "暂无节点"; _press_any_key; return; }
-        local tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local name port
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f"); port=$(jq -r '.port' "$f")
-            tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %-20s 当前端口 %s\n" "$i" "$name" "$port"
+        local tags=() names=() ports=() i=1
+        local tag name port rest
+        while IFS=$'\x1f' read -r tag _ name _ port rest; do
+            [[ "$rest" == *$'\x1fEND' ]] || continue
+            tags+=("$tag"); names+=("${name:-$tag}"); ports+=("$port")
+        done < <(_node_rows)
+        for tag in "${tags[@]}"; do
+            printf "  ${GREEN}[%d]${NC} %-20s 当前端口 %s\n" "$i" \
+                "${names[$((i-1))]}" "${ports[$((i-1))]}"
             i=$((i+1))
         done
         echo -e "  ${GREEN}[0]${NC} 返回"
@@ -5981,14 +6070,15 @@ _update_listen() {
     else
         local count; count=$(_node_count)
         [ "$count" -eq 0 ] && { _warn "暂无节点"; _press_any_key; return; }
-        local tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local name port listen
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
-            port=$(jq -r '.port' "$f"); listen=$(jq -r '.listen' "$f")
-            tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %-20s 端口 %-7s 当前监听 %s\n" "$i" "$name" "$port" "$listen"
+        local tags=() names=() ports=() listens=() i=1
+        local tag name port listen rest
+        while IFS=$'\x1f' read -r tag _ name _ port listen rest; do
+            [[ "$rest" == *$'\x1fEND' ]] || continue
+            tags+=("$tag"); names+=("${name:-$tag}"); ports+=("$port"); listens+=("$listen")
+        done < <(_node_rows)
+        for tag in "${tags[@]}"; do
+            printf "  ${GREEN}[%d]${NC} %-20s 端口 %-7s 当前监听 %s\n" "$i" \
+                "${names[$((i-1))]}" "${ports[$((i-1))]}" "${listens[$((i-1))]}"
             i=$((i+1))
         done
         echo -e "  ${GREEN}[0]${NC} 返回"

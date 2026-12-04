@@ -78,6 +78,20 @@ readonly XRAY_DEFAULT_DNS_JSON='{
   }'
 # 合并 JSON 对象数组(唯一真相): 后者覆盖前者同名顶层键。
 readonly JQ_MERGE_OBJECTS='reduce .[] as $o ({}; reduce ($o | to_entries[]) as $e (.; .[$e.key] = $e.value))'
+# 正常路径一次 jq 完成"类型/重复字段校验 + 合并"; 失败时再走 _config_layout_valid
+# 产出具体诊断, 避免每次配置读取都固定启动两个 jq。
+readonly JQ_MERGE_VALIDATED_OBJECTS='
+  if ((map(type) | all(. == "object")) | not) then
+    error("配置片段必须是 object")
+  else
+    (map(keys) | add // []) as $keys
+    | ($keys | group_by(.) | map(select(length > 1) | .[0])) as $dups
+    | if ($dups | length) > 0 then
+        error("配置片段含重复顶层字段")
+      else
+        '"$JQ_MERGE_OBJECTS"'
+      end
+  end'
 
 # ---------------------------------------------------------------------------
 # 默认 routing 规则集(唯一真相): _init_config_if_empty(20-xray-core) 与
@@ -568,7 +582,12 @@ _conf_file_for_field() {   # <顶层字段> → <文件名>
         burstObservatory) printf '13_burstObservatory.json' ;;
         geodata) printf '14_geodata.json' ;;
         version) printf '15_version.json' ;;
-        *) printf '99_%s.json' "$1" ;;
+        *)
+            case "$1" in
+                */*|*\\*|*$'\n'*|*$'\r'*) return 1 ;;
+            esac
+            printf '99_%s.json' "$1"
+            ;;
     esac
 }
 
@@ -607,9 +626,8 @@ _config_layout_valid() {
     return 0
 }
 
-# 合并视图(空 confs 输出 {}): 先校验片段布局, 重复顶层字段不进入合并。
+# 合并视图(空 confs 输出 {}): 正常路径一次 jq 完成校验+合并; 失败才逐文件诊断。
 _config_merged() {
-    _config_layout_valid || return 1
     local files=()
     local f
     for f in "$CONFIG_DIR"/*.json; do
@@ -619,6 +637,13 @@ _config_merged() {
         printf '{}'
         return 0
     fi
+    local merged
+    if merged=$(jq -s "$JQ_MERGE_VALIDATED_OBJECTS" "${files[@]}" 2>/dev/null); then
+        printf '%s' "$merged"
+        return 0
+    fi
+    # 失败时才逐文件定位; 正常路径只启动一次 jq。
+    _config_layout_valid || return 1
     jq -s "$JQ_MERGE_OBJECTS" "${files[@]}"
 }
 
@@ -643,7 +668,15 @@ _config_jq() {
 _config_write_merged() {   # <完整配置 JSON> [目标目录]
     local content="$1" dir="${2:-$CONFIG_DIR}"
     [ -n "$content" ] || return 1
-    printf '%s' "$content" | jq -e 'type == "object"' >/dev/null 2>&1 || return 1
+    # 顶层字段名会进入文件名, 必须在任何写入前整体校验, 避免 ../ 之类的路径穿越
+    # 造成部分片段已替换、后续片段才失败的半写入。
+    if ! printf '%s' "$content" | jq -e '
+        type == "object"
+        and (keys | all(.[]; test("^[A-Za-z0-9_.-]+$")))
+    ' >/dev/null 2>&1; then
+        _error "配置顶层字段名含非法字符(仅允许字母/数字/._-), 已拒绝写入"
+        return 1
+    fi
     _config_layout_valid "$dir" repair || return 1
     mkdir -p "$dir" || return 1
     local k v f split rc=0 written=$'\n'
@@ -828,23 +861,39 @@ _backup_config() {
     # 备份含密码/UUID/私钥: chmod 600 失败视为备份失败, 不能留下 0644 备份
     chmod 700 "$last_tmp" 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
     chmod 600 "$last_tmp"/*.json 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
-    # 新副本完整且权限就绪后才替换 lastbak; rm + mv 不是整目录原子提交。
-    rm -rf "$BACKUP_DIR/confs.lastbak"
-    mv -f "$last_tmp" "$BACKUP_DIR/confs.lastbak" 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
+    # 新副本完整且权限就绪后才替换 lastbak。先把旧目录移到 .old, 失败时可回滚;
+    # 直接 rm -rf 旧目录会在 mv 失败/崩溃时丢掉唯一可用备份。
+    local last="$BACKUP_DIR/confs.lastbak" old="$BACKUP_DIR/confs.lastbak.old"
+    rm -rf -- "$old"
+    if [ -e "$last" ]; then
+        mv -f -- "$last" "$old" 2>/dev/null || { rm -rf -- "$last_tmp"; return 1; }
+    fi
+    if ! mv -f -- "$last_tmp" "$last" 2>/dev/null; then
+        [ ! -e "$old" ] || mv -f -- "$old" "$last" 2>/dev/null || \
+            _error "配置备份替换失败, 旧备份保留在: $old"
+        rm -rf -- "$last_tmp"
+        return 1
+    fi
+    rm -rf -- "$old"
     return 0
 }
 
 _restore_config() {
-    [ -d "$BACKUP_DIR/confs.lastbak" ] || return 1
+    local last="$BACKUP_DIR/confs.lastbak"
+    if [ ! -d "$last" ] && [ -d "$BACKUP_DIR/confs.lastbak.old" ]; then
+        last="$BACKUP_DIR/confs.lastbak.old"
+        _warn "lastbak 缺失, 使用未完成替换前的旧备份: $last"
+    fi
+    [ -d "$last" ] || return 1
     # 逐文件回写, 先确认所有恢复片段可用, 再触碰当前配置。
     local content f files=()
     # 无匹配时 glob 会原样保留 pattern, 先按真实文件收集, 避免把 pattern 当成片段校验。
-    for f in "$BACKUP_DIR/confs.lastbak"/*.json; do
+    for f in "$last"/*.json; do
         [ -f "$f" ] || continue
         files+=("$f")
     done
     if [ "${#files[@]}" -eq 0 ]; then
-        _error "配置备份目录中没有 JSON 片段: $BACKUP_DIR/confs.lastbak"
+        _error "配置备份目录中没有 JSON 片段: $last"
         return 1
     fi
     for f in "${files[@]}"; do
@@ -854,10 +903,10 @@ _restore_config() {
         fi
     done
     content=$(jq -s "$JQ_MERGE_OBJECTS" "${files[@]}") || {
-        _error "读取备份失败($BACKUP_DIR/confs.lastbak)"
+        _error "读取备份失败($last)"
         return 1
     }
-    [ -n "$content" ] || { _error "读取备份失败($BACKUP_DIR/confs.lastbak)"; return 1; }
+    [ -n "$content" ] || { _error "读取备份失败($last)"; return 1; }
     if ! _config_write_merged "$content"; then
         _error "配置回滚失败($CONFIG_DIR)"
         return 1
@@ -1237,8 +1286,9 @@ _link_host() {   # <addr>; 输出可直接拼进链接的 host 段
 _link_at_split() {   # <link>; 无 @ 时返回 1 且不输出, 否则经调用方作用域给出 before_at/after_at/host_part
     local link="$1"
     [[ "$link" == *@* ]] || return 1
-    before_at="${link%%@*}"
-    after_at="${link#*@}"
+    # 与解析器一致按最后一个 @ 分割: 用户信息里未转义的 @ 不能把 host 段切错。
+    before_at="${link%@*}"
+    after_at="${link##*@}"
     if [[ "$after_at" == "["* ]]; then
         host_part="${after_at%%]*}]"
     else

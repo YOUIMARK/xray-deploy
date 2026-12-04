@@ -1409,6 +1409,41 @@ config_sync_empty_short_id_probe() (
 )
 check 'config sync accepts an empty Reality short id' config_sync_empty_short_id_probe
 
+config_sync_missing_short_id_clears_stale_probe() (
+    local d="$TMP/config-sync-missing-sid"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK"; return 0; }
+    jq -n '{id:"node.000000000000000c",tag:"rx",name:"RX-443",protocol:"vless-xhttp-reality",port:443,
+        listen:"::",link_addr:"203.0.113.9",uuid:"uuid-old",sni:"old.example",public_key:"PBK-OLD",
+        short_id:"ab",path:"/old",flow:"",share_link:"vless://old"}' > "$NODES_DIR/rx.json" || return 1
+    # config 是唯一真相: shortIds 空数组与键缺失都必须清除旧 short_id。
+    _config_write_merged '{"inbounds":[
+        {"tag":"rx","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/new"},
+           "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
+             "shortIds":[],"target":"new.example:443"}}}]}' || return 1
+    _sync_all_node_links_from_config || return 1
+    jq -e '.short_id == "" and (.share_link | contains("sid=") and (contains("sid=ab") | not))' \
+        "$NODES_DIR/rx.json" >/dev/null || return 1
+    jq '.short_id = "cd"' "$NODES_DIR/rx.json" > "$NODES_DIR/rx.next" &&
+        mv -f "$NODES_DIR/rx.next" "$NODES_DIR/rx.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"rx","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/new"},
+           "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
+             "target":"new.example:443"}}}]}' || return 1
+    _sync_all_node_links_from_config || return 1
+    jq -e '.short_id == "" and (.share_link | contains("sid=cd") | not)' "$NODES_DIR/rx.json" >/dev/null
+)
+check 'config sync clears stale short_id when shortIds is empty or absent' config_sync_missing_short_id_clears_stale_probe
+
 config_sync_hy2_probe() (
     local d="$TMP/config-sync-hy2" before
     mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
