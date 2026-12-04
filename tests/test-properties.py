@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""确定性性质测试: 分享链接解析/收集与 Shell URL 编码的跨语言契约。"""
+
+import base64
+import importlib.util
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("outbound_link", ROOT / "support" / "outbound_link.py")
+MODULE = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MODULE)
+
+CASES = max(1, int(os.environ.get("PROPERTY_CASES", "120")))
+SEED = int(os.environ.get("PROPERTY_SEED", "0x5EED"), 0)
+RNG = random.Random(SEED)
+UUID = "11111111-1111-4111-8111-111111111111"
+
+CHECKS = []
+
+
+def check(name, condition, detail=""):
+    CHECKS.append((name, bool(condition), detail))
+
+
+def tag_value():
+    alphabet = list("abcXYZ019 -_%#?&=;,:@/()[]{}") + ["节点", "测试", "🚀", "://", "%2F"]
+    return "".join(RNG.choice(alphabet) for _ in range(RNG.randint(0, 18)))
+
+
+def quote_tag(value):
+    return urllib.parse.quote(value, safe="")
+
+
+def host_value():
+    pool = [
+        "example.com",
+        "sub.example.net",
+        "xn--fiqs8s.example",
+        "127.0.0.1",
+        "2001:db8::1",
+    ]
+    return RNG.choice(pool)
+
+
+def authority(host, port):
+    rendered = "[%s]" % host if ":" in host else host
+    return "%s:%d" % (rendered, port)
+
+
+def make_link(protocol, tag=None):
+    tag = tag_value() if tag is None else tag
+    port = RNG.randint(1, 65535)
+    if protocol == "vless":
+        return "vless://%s@%s?encryption=none&security=tls&sni=example.com&type=tcp#%s" % (
+            UUID, authority(host_value(), port), quote_tag(tag)
+        )
+    if protocol == "trojan":
+        return "trojan://p%%40ss@%s?security=tls&sni=example.com#%s" % (
+            authority(host_value(), port), quote_tag(tag)
+        )
+    if protocol == "ss":
+        userinfo = base64.b64encode(("aes-128-gcm:pass-%d" % port).encode()).decode()
+        return "ss://%s@%s#%s" % (userinfo, authority(host_value(), port), quote_tag(tag))
+    if protocol == "socks":
+        password = "pass-%d" % port
+        return "socks5://u%%40x:%s@%s#%s" % (password, authority(host_value(), port), quote_tag(tag))
+    if protocol == "hysteria2":
+        return "hysteria2://pass-%d@%s?sni=example.com#%s" % (
+            port, authority(host_value(), port), quote_tag(tag)
+        )
+    raise AssertionError(protocol)
+
+
+PROTOCOLS = ("vless", "trojan", "ss", "socks", "hysteria2")
+SEPARATORS = ("\n", "\n\n", " ", "\t", ", ", ";", "，", "；", "\r\n")
+
+
+def test_single_canonical_link_with_scheme_in_tag():
+    # 生成器会百分号编码 tag，因此规范链接不会把裸 "://" 写进 fragment；
+    # 这样既保留 tag 原值，也不与“无分隔符拼接多条链接”的兼容契约冲突。
+    tag = "tag-vless://nested"
+    link = make_link("vless", tag)
+    try:
+        parsed = MODULE.parse_link(link)
+        check("编码后的 fragment:// 单链接可解析", parsed["tag"] == tag, repr(parsed.get("tag")))
+        collected = MODULE.collect_links(link)
+        check("编码后的 fragment:// 不被拆成两条", collected == [link], repr(collected))
+    except Exception as error:  # noqa: BLE001 - 测试需要报告任何异常
+        check("编码后的 fragment:// 单链接可解析", False, repr(error))
+        check("编码后的 fragment:// 不被拆成两条", False, repr(error))
+
+
+def test_separator_groups():
+    for _ in range(CASES):
+        links = [make_link(RNG.choice(PROTOCOLS)) for _ in range(RNG.randint(1, 5))]
+        separator = RNG.choice(SEPARATORS)
+        text = separator.join(links)
+        try:
+            collected = MODULE.collect_links(text)
+            check(
+                "分隔符分组的链接顺序与内容不变",
+                collected == links,
+                "sep=%r\nwant=%r\ngot=%r" % (separator, links, collected),
+            )
+            again = MODULE.collect_links("\n".join(collected))
+            check("collect_links 幂等", again == collected, "first=%r\nsecond=%r" % (collected, again))
+        except Exception as error:  # noqa: BLE001
+            check("分隔符分组的链接顺序与内容不变", False, "sep=%r error=%r" % (separator, error))
+            check("collect_links 幂等", False, repr(error))
+
+
+def test_nested_base64():
+    links = [make_link("vless"), make_link("socks")]
+    text = "\n".join(links)
+    for level in range(1, 4):
+        encoded = text
+        for _ in range(level):
+            encoded = base64.b64encode(encoded.encode()).decode()
+        try:
+            collected = MODULE.collect_links(encoded)
+            check("Base64 嵌套 %d 层" % level, collected == links, repr(collected))
+        except Exception as error:  # noqa: BLE001
+            check("Base64 嵌套 %d 层" % level, False, repr(error))
+
+
+def test_parse_batch_preserves_tags():
+    for _ in range(max(10, CASES // 4)):
+        links = [make_link(RNG.choice(PROTOCOLS)) for _ in range(RNG.randint(1, 6))]
+        expected_tags = [MODULE.parse_link(link)["tag"] for link in links]
+        payload = MODULE.parse_batch("\n".join(links))
+        got_tags = [item["tag"] for item in payload["links"]]
+        check("parse_batch 数量/顺序/tag", got_tags == expected_tags, "%r != %r" % (got_tags, expected_tags))
+        check("parse_batch 不跳过合法链接", payload["skipped"] == [], repr(payload["skipped"]))
+
+
+def test_parser_total_function():
+    alphabet = list("vless://trojan://hysteria2://ss://socks5://@[]:%#?&=/，；。 \t-_.~abcXYZ019中文🚀")
+    for _ in range(CASES * 2):
+        value = "".join(RNG.choice(alphabet) for _ in range(RNG.randint(0, 80)))
+        try:
+            result = MODULE.parse_link(value)
+        except MODULE.ParseError:
+            continue
+        except Exception as error:  # noqa: BLE001
+            check("parse_link 只抛 ParseError", False, "input=%r error=%r" % (value, error))
+            return
+        required = {"tag", "protocol", "server", "port", "outbound"}
+        check("合法解析结果字段完整", required <= set(result), repr(result))
+        if not required <= set(result):
+            return
+    check("parse_link 只抛 ParseError", True)
+
+
+def shell_percent_encode(values):
+    bash = shutil.which("bash")
+    jq = shutil.which("jq")
+    if not bash or not jq:
+        return None
+    script = r'''
+set -u
+. "$1/lib/00-common.sh"
+jq -r '.[]' | while IFS= read -r value; do
+    _url_encode "$value"
+    printf '\n'
+done
+'''
+    completed = subprocess.run(
+        [bash, "-c", script, "bash", str(ROOT)],
+        input=json.dumps(values),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr)
+    return completed.stdout.splitlines()
+
+
+def test_shell_url_encode_roundtrip():
+    if os.name == "nt":
+        check("Shell/Python URL 编码往返", True, "skipped: Windows host")
+        return
+    values = [
+        "",
+        "abcXYZ019-._~",
+        "a b",
+        "100%",
+        "a+b",
+        "a/b?c#d&e=f",
+        "用户名",
+        "🚀 emoji",
+        "a@b:c",
+        "%2F",
+    ]
+    for _ in range(max(10, CASES // 4)):
+        values.append(tag_value().replace("\n", ""))
+    values = [value for value in values if "\x00" not in value and all(ord(ch) >= 0x20 for ch in value)]
+    try:
+        encoded = shell_percent_encode(values)
+        if encoded is None:
+            check("Shell/Python URL 编码往返", True, "skipped: bash/jq unavailable")
+            return
+        check("Shell URL 编码数量", len(encoded) == len(values), "%d != %d" % (len(encoded), len(values)))
+        pattern = re.compile(r"^(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})*$")
+        for value, token in zip(values, encoded):
+            check("Shell URL 编码字符集", pattern.fullmatch(token) is not None, token)
+            check(
+                "Shell/Python URL 编码往返",
+                MODULE.percent_decode(token) == value,
+                "value=%r token=%r" % (value, token),
+            )
+    except Exception as error:  # noqa: BLE001
+        check("Shell/Python URL 编码往返", False, repr(error))
+
+
+def main():
+    tests = [
+        test_single_canonical_link_with_scheme_in_tag,
+        test_separator_groups,
+        test_nested_base64,
+        test_parse_batch_preserves_tags,
+        test_parser_total_function,
+        test_shell_url_encode_roundtrip,
+    ]
+    for test in tests:
+        try:
+            test()
+        except Exception as error:  # noqa: BLE001 - 保留完整失败上下文
+            check(test.__name__, False, repr(error))
+    failed = [item for item in CHECKS if not item[1]]
+    for name, ok, detail in failed[:20]:
+        print("FAIL - %s" % name)
+        if detail:
+            print(detail)
+    print("property: %d passed, %d failed (cases=%d seed=%#x)" % (
+        len(CHECKS) - len(failed), len(failed), CASES, SEED
+    ))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

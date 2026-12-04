@@ -1022,6 +1022,47 @@ SH
     )
     check 'device: failed old-device release keeps it for a later retry' device_commit_failure_queues_old
 
+    commit_pending_read_failure_aborts() (
+        rm -f -- "$STATE_DIR/$WARP_DEVICE_STATE_KEY" "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY"
+        _warp_device_record "$WARP_DEVICE_STATE_KEY" OLD_READ OLDTOK plus || return 1
+        _warp_device_record "$WARP_DEVICE_PENDING_KEY" NEW_READ NEWTOK plus || return 1
+        local before; before=$(cat "$STATE_DIR/$WARP_DEVICE_STATE_KEY")
+        _state_get() {
+            [ "$1" = "$WARP_DEVICE_PENDING_KEY" ] && return 1
+            cat "$STATE_DIR/$1"
+        }
+        ! _warp_device_commit || return 1
+        [ "$(cat "$STATE_DIR/$WARP_DEVICE_STATE_KEY")" = "$before" ] || return 1
+        [ -e "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" ]
+    )
+    check 'device: pending read failure aborts without touching current' commit_pending_read_failure_aborts
+
+    commit_current_read_failure_aborts() (
+        rm -f -- "$STATE_DIR/$WARP_DEVICE_STATE_KEY" "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY"
+        _warp_device_record "$WARP_DEVICE_STATE_KEY" OLD_READ2 OLDTOK plus || return 1
+        _warp_device_record "$WARP_DEVICE_PENDING_KEY" NEW_READ2 NEWTOK plus || return 1
+        local before; before=$(cat "$STATE_DIR/$WARP_DEVICE_STATE_KEY")
+        _state_get() {
+            [ "$1" = "$WARP_DEVICE_STATE_KEY" ] && return 1
+            cat "$STATE_DIR/$1"
+        }
+        ! _warp_device_commit || return 1
+        [ "$(cat "$STATE_DIR/$WARP_DEVICE_STATE_KEY")" = "$before" ] || return 1
+        [ -e "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" ]
+    )
+    check 'device: current read failure aborts without overwriting' commit_current_read_failure_aborts
+
+    commit_retire_failure_rolls_back_current() (
+        rm -f -- "$STATE_DIR/$WARP_DEVICE_STATE_KEY" "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY"
+        _warp_device_record "$WARP_DEVICE_STATE_KEY" OLD_RETIRE OLDTOK plus || return 1
+        _warp_device_record "$WARP_DEVICE_PENDING_KEY" NEW_RETIRE NEWTOK plus || return 1
+        _warp_device_retire_json() { return 1; }
+        ! _warp_device_commit || return 1
+        [ "$(_warp_device_fields "$WARP_DEVICE_STATE_KEY" | cut -f1)" = OLD_RETIRE ] || return 1
+        [ ! -e "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY" ]
+    )
+    check 'device: retire failure restores old current without overlap' commit_retire_failure_rolls_back_current
+
     license_bind_errors_preserve_current_device() (
         local dir
         rm -f -- "$STATE_DIR/$WARP_DEVICE_STATE_KEY" "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY"

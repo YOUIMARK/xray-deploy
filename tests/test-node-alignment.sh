@@ -304,9 +304,13 @@ jq 'del(.flow)' "$TMP/reality-flow.json" > "$TMP/reality-no-flow.json"
 link=$(_rebuild_reality_link "$TMP/reality-no-flow.json") || link=""
 check 'xhttp reality rebuild omits empty flow' lacks "$link" 'flow='
 jq -n '{protocol:"vless-xhttp-reality",name:"rx-empty-sid",link_addr:"edge",port:443,uuid:"id",
-    sni:"site.example",public_key:"pk",short_id:"",path:"/p",flow:""}' > "$TMP/reality-empty-sid.json"
+    sni:"site.example",public_key:"pk",short_id:"",short_id_empty_allowed:true,path:"/p",flow:""}' > "$TMP/reality-empty-sid.json"
 link=$(_rebuild_reality_link "$TMP/reality-empty-sid.json") || link=""
-check 'reality rebuild accepts empty short id' contains "$link" '&sid='
+check 'reality rebuild accepts explicitly allowed empty short id' contains "$link" '&sid='
+jq 'del(.short_id_empty_allowed)' "$TMP/reality-empty-sid.json" > "$TMP/reality-empty-sid-unproven.json"
+rc=0; out=$(_rebuild_reality_link "$TMP/reality-empty-sid-unproven.json") || rc=$?
+check 'reality rebuild rejects unproven empty short id' eq "$rc" 1
+check 'reality rebuild prints nothing for unproven empty short id' eq "$out" ""
 jq 'del(.short_id)' "$TMP/reality-empty-sid.json" > "$TMP/reality-no-sid.json"
 rc=0; out=$(_rebuild_reality_link "$TMP/reality-no-sid.json") || rc=$?
 check 'reality rebuild rejects missing short id' eq "$rc" 1
@@ -1403,11 +1407,49 @@ config_sync_empty_short_id_probe() (
            "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
              "shortIds":[""],"target":"new.example:443"}}}]}' || return 1
     _sync_all_node_links_from_config || return 1
-    jq -e '.short_id == "" and .uuid == "uuid-new" and .sni == "new.example"
+    jq -e '.short_id == "" and .short_id_empty_allowed == true
+        and .uuid == "uuid-new" and .sni == "new.example"
         and (.share_link | contains("&sid=") and (contains("sid=ab") | not))' \
         "$NODES_DIR/rx.json" >/dev/null
 )
 check 'config sync accepts an empty Reality short id' config_sync_empty_short_id_probe
+
+config_sync_missing_short_id_fails_probe() (
+    local d="$TMP/config-sync-missing-sid"
+    mkdir -p "$d/nodes" "$d/confs" "$d/state" "$d/backup" || return 1
+    eval "$actual_config_jq"
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    _with_config_lock() { "$@"; }
+    _reality_public_from_private() { REALITY_DERIVED_PK="PBK"; return 0; }
+    jq -n '{id:"node.000000000000000c",tag:"rx",name:"RX-443",protocol:"vless-xhttp-reality",port:443,
+        listen:"::",link_addr:"203.0.113.9",uuid:"uuid-old",sni:"old.example",public_key:"PBK-OLD",
+        short_id:"ab",path:"/old",flow:"",share_link:"vless://old"}' > "$NODES_DIR/rx.json" || return 1
+    # 空数组不能生成 sid=: 同步必须失败, 并删除旧的 short_id, 不能伪造可用空值。
+    _config_write_merged '{"inbounds":[
+        {"tag":"rx","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/new"},
+           "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
+             "shortIds":[],"target":"new.example:443"}}}]}' || return 1
+    if _sync_all_node_links_from_config 2>/dev/null; then return 1; fi
+    jq -e '(has("short_id") | not) and (has("short_id_empty_allowed") | not)
+        and .share_link == "vless://old"' "$NODES_DIR/rx.json" >/dev/null || return 1
+    # 键缺失同样失败: 即使元数据里残留 short_id, 也不能把空值当成合法 shortId。
+    jq '.short_id = "cd"' "$NODES_DIR/rx.json" > "$NODES_DIR/rx.next" &&
+        mv -f "$NODES_DIR/rx.next" "$NODES_DIR/rx.json" || return 1
+    _config_write_merged '{"inbounds":[
+        {"tag":"rx","protocol":"vless","port":443,"listen":"::",
+         "settings":{"clients":[{"id":"uuid-new"}]},
+         "streamSettings":{"security":"reality","network":"xhttp",
+           "xhttpSettings":{"path":"/new"},
+           "realitySettings":{"privateKey":"PRIV","serverNames":["new.example"],
+             "target":"new.example:443"}}}]}' || return 1
+    if _sync_all_node_links_from_config 2>/dev/null; then return 1; fi
+    jq -e '(has("short_id") | not) and (has("short_id_empty_allowed") | not)
+        and .share_link == "vless://old"' "$NODES_DIR/rx.json" >/dev/null
+)
+check 'config sync fails and clears stale short_id when shortIds is empty or absent' config_sync_missing_short_id_fails_probe
 
 config_sync_hy2_probe() (
     local d="$TMP/config-sync-hy2" before

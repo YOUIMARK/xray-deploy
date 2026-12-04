@@ -1608,8 +1608,6 @@ def collect_links(text):
             text = decoded.decode("utf-8")
         except UnicodeDecodeError:
             fail("Base64 内容不是分享链接")
-        if "://" not in text:
-            fail("Base64 内容不是分享链接")
         depth += 1
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # 中文逗号/分号只在其后紧跟协议前缀时才是分隔符，避免切断未转义的 tag

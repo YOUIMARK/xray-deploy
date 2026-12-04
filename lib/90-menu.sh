@@ -99,26 +99,16 @@ _print_status_bar() {
 }
 
 # 节点类型检测(用于条件显示管理菜单)
-_has_hy2_nodes() {
-    local f
-    [ -d "$NODES_DIR" ] || return 1
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        [ "$(jq -r '.protocol' "$f" 2>/dev/null)" = "hysteria2" ] && return 0
-    done
+_has_node_rows() {
+    local row
+    while IFS= read -r row; do
+        [ -n "$row" ] && return 0
+    done < <(_node_rows "${1:-}")
     return 1
 }
 
-_has_reality_nodes() {
-    local f
-    [ -d "$NODES_DIR" ] || return 1
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-        case "$proto" in *reality*) return 0 ;; esac
-    done
-    return 1
-}
+_has_hy2_nodes() { _has_node_rows hysteria2; }
+_has_reality_nodes() { _has_node_rows reality; }
 
 # _menu_require_tty 需要控制终端；stdin 非 tty 重挂 /dev/tty，不支持管道菜单输入。
 # 组重定向保留 stderr；rc 0=终端可用，1=不可用。
@@ -1109,21 +1099,16 @@ _modify_node() {
     echo; echo -e "  ${CYAN}【修改节点】${NC}"
     printf "  %-3s %-21s %-20s %-30s %-6s %s\n" "#" "ID" "名称" "协议" "端口" "监听"
     echo "  -------------------------------------------------------------------------------------------"
-    local f tags=() i=1
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        local tag name proto port listen node_id
-        tag=$(basename "$f" .json)
-        name=$(jq -r '.name // .tag // empty' "$f" 2>/dev/null)
-        proto=$(jq -r '.protocol // empty' "$f" 2>/dev/null)
-        port=$(jq -r '.port // "-"' "$f" 2>/dev/null)
-        listen=$(jq -r '.listen // "::"' "$f" 2>/dev/null)
-        node_id=$(jq -r '.id // "—"' "$f" 2>/dev/null)
+    local tags=() i=1 tag name proto port listen node_id rest
+    while IFS=$'\x1f' read -r tag node_id name proto port listen rest; do
+        [[ "$rest" == *$'\x1fEND' ]] || { _warn "节点元数据行格式异常, 已跳过: ${tag:-?}"; continue; }
         tags+=("$tag")
+        [ -n "$node_id" ] || node_id="—"
+        [ -n "$name" ] || name="$tag"
         printf "  ${GREEN}[%d]${NC} %-21s %s %-30s %-6s %s\n" \
             "$i" "${node_id}" "$(_menu_name_pad "${name:-$tag}")" "${proto:-?}" "${port:-?}" "${listen:-::}"
         i=$((i+1))
-    done
+    done < <(_node_rows)
     echo -e "  ${GREEN}[0]${NC} 返回"
     local choice
     read -rp "  选择节点: " choice || return 0
@@ -1268,19 +1253,24 @@ _hy2_masq_menu() {
         [ "$(jq -r '.protocol // empty' "$preset_meta" 2>/dev/null)" = "hysteria2" ] \
             || { _error "不是 Xray Hy2 节点: $tag"; _press_any_key; return 1; }
     else
-        local f tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            [ "$proto" = "hysteria2" ] || continue
-            local name desc
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
-            desc=$(_hy2_masq_desc "$tag")
+        local tags=() names=() i=1 name node_id rest
+        while IFS=$'\x1f' read -r tag node_id name rest; do
+            [[ "$rest" == *$'\x1fEND' ]] || continue
             tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %s 当前: %s\n" "$i" "$(_menu_name_pad "$name")" "${desc:-默认 404 页面}"
+            names+=("${name:-$tag}")
+        done < <(_node_rows hysteria2)
+        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
+        local -A descs=()
+        local desc_tag desc end
+        for tag in "${tags[@]}"; do descs["$tag"]="默认 404 页面"; done
+        while IFS=$'\x1f' read -r desc_tag desc end; do
+            [ "$end" = "END" ] && descs["$desc_tag"]="$desc"
+        done < <(_hy2_masq_desc_rows "${tags[@]}")
+        for tag in "${tags[@]}"; do
+            desc="${descs[$tag]}"
+            printf "  ${GREEN}[%d]${NC} %s 当前: %s\n" "$i" "$(_menu_name_pad "${names[$((i-1))]}")" "$desc"
             i=$((i+1))
         done
-        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
         echo -e "  ${GREEN}[0]${NC} 返回"
         read -rp "  选择节点: " choice || return 1
         [ "$choice" = "0" ] && return
@@ -1584,18 +1574,18 @@ _hy2_toggle_brutal() {
         [ "$(jq -r '.protocol // empty' "$preset_meta" 2>/dev/null)" = "hysteria2" ] \
             || { _error "不是 Xray Hy2 节点: $tag"; _press_any_key; return 1; }
     else
-        local f tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            [ "$proto" = "hysteria2" ] || continue
-            local name cc
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f"); cc=$(jq -r '.congestion' "$f")
-            tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %s 当前: %s\n" "$i" "$(_menu_name_pad "$name")" "$cc"
+        local tags=() names=() ccs=() i=1
+        local tag name proto port listen link_addr pref_port pref_addr auth cc up down obfs hop sni end
+        while IFS=$'\x1f' read -r tag node_id name proto port listen link_addr \
+            pref_port pref_addr auth cc up down obfs hop sni end; do
+            [ "$end" = "END" ] || continue
+            tags+=("$tag"); names+=("${name:-$tag}"); ccs+=("$cc")
+        done < <(_node_rows hysteria2)
+        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
+        for tag in "${tags[@]}"; do
+            printf "  ${GREEN}[%d]${NC} %s 当前: %s\n" "$i" "$(_menu_name_pad "${names[$((i-1))]}")" "${ccs[$((i-1))]}"
             i=$((i+1))
         done
-        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
         echo -e "  ${GREEN}[0]${NC} 返回"
         read -rp "  选择节点: " choice
         [ "$choice" = "0" ] && return
@@ -1675,19 +1665,21 @@ _hy2_adjust_bandwidth() {
         [ "$(jq -r '.protocol // empty' "$preset_meta" 2>/dev/null)" = "hysteria2" ] \
             || { _error "不是 Xray Hy2 节点: $tag"; _press_any_key; return 1; }
     else
-        local f tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            [ "$proto" = "hysteria2" ] || continue
-            local name cc up down
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
-            cc=$(jq -r '.congestion' "$f"); up=$(jq -r '.brutal_up // empty' "$f"); down=$(jq -r '.brutal_down // empty' "$f")
-            tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %s cc=%-6s up=%-12s down=%s\n" "$i" "$(_menu_name_pad "$name")" "$cc" "${up:--}" "${down:--}"
+        local tags=() names=() ccs=() ups=() downs=() i=1
+        local tag name proto port listen link_addr pref_port pref_addr auth cc up down obfs hop sni end
+        while IFS=$'\x1f' read -r tag node_id name proto port listen link_addr \
+            pref_port pref_addr auth cc up down obfs hop sni end; do
+            [ "$end" = "END" ] || continue
+            tags+=("$tag"); names+=("${name:-$tag}"); ccs+=("$cc")
+            ups+=("$up"); downs+=("$down")
+        done < <(_node_rows hysteria2)
+        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
+        for tag in "${tags[@]}"; do
+            printf "  ${GREEN}[%d]${NC} %s cc=%-6s up=%-12s down=%s\n" "$i" \
+                "$(_menu_name_pad "${names[$((i-1))]}")" "${ccs[$((i-1))]}" \
+                "${ups[$((i-1))]:--}" "${downs[$((i-1))]:--}"
             i=$((i+1))
         done
-        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
         echo -e "  ${GREEN}[0]${NC} 返回"
         read -rp "  选择节点: " choice
         [ "$choice" = "0" ] && return
@@ -1819,20 +1811,22 @@ _hy2_obfs_menu() {
         [ "$(jq -r '.protocol // empty' "$preset_meta" 2>/dev/null)" = "hysteria2" ] \
             || { _error "不是 Xray Hy2 节点: $tag"; _press_any_key; return 1; }
     else
-        local f tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            [ "$proto" = "hysteria2" ] || continue
-            local name otype osize
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f")
-            otype=$(jq -r '.obfs_type // empty' "$f")
-            osize=$(_hy2_obfs_size_get "$f")
-            tags+=("$tag")
-            printf "  ${GREEN}[%d]${NC} %s 当前: %s%s\n" "$i" "$(_menu_name_pad "$name")" "${otype:-未启用}" "${osize:+ (packetSize=${osize})}"
+        local tags=() names=() otypes=() osizes=() i=1
+        local tag name proto port listen link_addr pref_port pref_addr auth cc up down obfs hop sni end
+        while IFS=$'\x1f' read -r tag node_id name proto port listen link_addr \
+            pref_port pref_addr auth cc up down obfs hop sni end; do
+            [ "$end" = "END" ] || continue
+            tags+=("$tag"); names+=("${name:-$tag}"); otypes+=("$obfs")
+            osizes+=("$(_hy2_obfs_size_get "$NODES_DIR/${tag}.json")")
+        done < <(_node_rows hysteria2)
+        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
+        for tag in "${tags[@]}"; do
+            local idx=$((i-1)) osize="${osizes[$((i-1))]}"
+            printf "  ${GREEN}[%d]${NC} %s 当前: %s%s\n" "$i" \
+                "$(_menu_name_pad "${names[$idx]}")" "${otypes[$idx]:-未启用}" \
+                "${osize:+ (packetSize=${osize})}"
             i=$((i+1))
         done
-        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Xray Hy2 节点"; _press_any_key; return; }
         echo -e "  ${GREEN}[0]${NC} 返回"
         read -rp "  选择节点: " choice
         [ "$choice" = "0" ] && return
@@ -2139,21 +2133,25 @@ _reality_domain_menu() {
     while true; do
         clear
         echo; echo -e "  ${CYAN}【Reality 域名管理】${NC}"
-        local f tags=() i=1
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            case "$proto" in *reality*) ;; *) continue ;; esac
-            local tag name sni
-            tag=$(basename "$f" .json); name=$(jq -r '.name' "$f"); sni=$(jq -r '.sni' "$f")
+        local tags=() names=() snis=() i=1
+        local tag name proto port listen link_addr pref_port pref_addr auth cc up down obfs hop sni end
+        # shellcheck disable=SC2034  # 固定 17 列; 本菜单只消费 tag/name/sni
+        while IFS=$'\x1f' read -r tag node_id name proto port listen link_addr \
+            pref_port pref_addr auth cc up down obfs hop sni end; do
+            [ "$end" = "END" ] || continue
             tags+=("$tag")
+            names+=("${name:-$tag}")
+            snis+=("$sni")
+        done < <(_node_rows reality)
+        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Reality 节点"; _press_any_key; return; }
+        for tag in "${tags[@]}"; do
             # 显示实际拓扑；域名切换按 direct/tunnel 分别更新目标。
             local mlabel="隧道"
             [ "$(_reality_node_mode "$tag")" = "direct" ] && mlabel="直连"
-            printf "  ${GREEN}[%d]${NC} %-24s [%s] 当前域名: %s\n" "$i" "$name" "$mlabel" "$sni"
+            printf "  ${GREEN}[%d]${NC} %-24s [%s] 当前域名: %s\n" "$i" \
+                "${names[$((i-1))]}" "$mlabel" "${snis[$((i-1))]}"
             i=$((i+1))
         done
-        [ ${#tags[@]} -eq 0 ] && { _warn "暂无 Reality 节点"; _press_any_key; return; }
         echo -e "  ${GREEN}[0]${NC} 返回"
         read -rp "  选择节点: " choice || return 0
         [ "$choice" = "0" ] && return

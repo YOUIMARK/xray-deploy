@@ -623,7 +623,14 @@ _warp_device_release() {   # <key>
 # 解绑失败的设备进入独立列表, 保留 id/token 供菜单或下次操作重试。
 _warp_device_retired_count() {
     local json count
-    json=$(_state_get "$WARP_DEVICE_RETIRED_KEY" 2>/dev/null) || json=""
+    if [ -e "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY" ]; then
+        json=$(_state_get "$WARP_DEVICE_RETIRED_KEY" 2>/dev/null) || {
+            _warn "读取 WARP 待释放列表失败"
+            return 1
+        }
+    else
+        json=""
+    fi
     [ -n "$json" ] || { printf '0\n'; return 0; }
     command -v jq >/dev/null 2>&1 || { printf '0\n'; return 1; }
     count=$(printf '%s' "$json" | jq -r 'if type == "array" then length else 0 end' 2>/dev/null) || count=0
@@ -636,23 +643,30 @@ _warp_device_retire_json() {   # <record-json>
     command -v jq >/dev/null 2>&1 || return 1
     dir=$(mktemp -d "${TMPDIR:-/tmp}/warp-retire.XXXXXX") || return 1
     chmod 700 "$dir" 2>/dev/null || { rm -rf -- "$dir"; return 1; }
-    if printf '%s' "$record" > "$dir/record.json" &&
-        { _state_get "$WARP_DEVICE_RETIRED_KEY" > "$dir/list.json" 2>/dev/null || printf '[]' > "$dir/list.json"; } &&
-        [ -s "$dir/list.json" ] &&
-        jq -cs '
-            (.[0] // []) as $old
-            | (.[1] // {}) as $new
-            | if ($old | type) != "array" then
-                error("retired state is not an array")
-              elif (($new.id // "") | test("^[A-Za-z0-9_.-]+$") | not)
-                or (($new.token // "") == "") then
-                error("invalid device record")
-              else
-                ($old + [{id: $new.id, token: $new.token, account: ($new.account // "free")}])
-                | unique_by(.id)
-              end
-        ' "$dir/list.json" "$dir/record.json" > "$dir/next.json"; then
-        _state_set "$WARP_DEVICE_RETIRED_KEY" "$(cat "$dir/next.json")" && rc=0
+    if printf '%s' "$record" > "$dir/record.json"; then
+        if [ -e "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY" ]; then
+            _state_get "$WARP_DEVICE_RETIRED_KEY" > "$dir/list.json" 2>/dev/null && rc=0
+        else
+            printf '[]' > "$dir/list.json" && rc=0
+        fi
+        if [ "$rc" -eq 0 ] && [ -s "$dir/list.json" ] &&
+            jq -cs '
+                (.[0] // []) as $old
+                | (.[1] // {}) as $new
+                | if ($old | type) != "array" then
+                    error("retired state is not an array")
+                  elif (($new.id // "") | test("^[A-Za-z0-9_.-]+$") | not)
+                    or (($new.token // "") == "") then
+                    error("invalid device record")
+                  else
+                    ($old + [{id: $new.id, token: $new.token, account: ($new.account // "free")}])
+                    | unique_by(.id)
+                  end
+            ' "$dir/list.json" "$dir/record.json" > "$dir/next.json"; then
+            _state_set "$WARP_DEVICE_RETIRED_KEY" "$(cat "$dir/next.json")" && rc=0
+        else
+            rc=1
+        fi
     fi
     rm -rf -- "$dir"
     [ "$rc" -eq 0 ]
@@ -667,7 +681,7 @@ _warp_device_retire_key() {   # <key>
 
 _warp_device_retired_release() {
     local dir rc=0 id token
-    if ! _state_get "$WARP_DEVICE_RETIRED_KEY" >/dev/null 2>&1; then
+    if [ ! -e "$STATE_DIR/$WARP_DEVICE_RETIRED_KEY" ]; then
         return 0
     fi
     command -v jq >/dev/null 2>&1 || return 1
@@ -703,35 +717,60 @@ _warp_device_retired_release() {
 
 _warp_device_release_or_retire() {   # <key>
     local key="${1:-}"
-    _warp_device_fields "$key" >/dev/null 2>&1 || return 0
+    [ -e "$STATE_DIR/$key" ] || return 0
+    _warp_device_fields "$key" >/dev/null 2>&1 || {
+        _warn "读取 WARP 设备记录失败, 未释放或退休: $key"
+        return 1
+    }
     _warp_device_release "$key" && return 0
     _warp_device_retire_key "$key"
 }
 
-# 新设备已生效: 待确认记录提升为当前设备, 上一台设备先转入待释放列表再解绑。
+# 新设备已生效: 待确认记录提升为当前设备, 再把上一台设备转入待释放列表并解绑;
+# 转入失败时回滚 current, 避免 retired 与仍在使用的旧设备重叠。
 _warp_device_commit() {
     local pending old pending_id old_id
-    pending=$(_state_get "$WARP_DEVICE_PENDING_KEY" 2>/dev/null) || pending=""
+    if [ -e "$STATE_DIR/$WARP_DEVICE_PENDING_KEY" ]; then
+        pending=$(_state_get "$WARP_DEVICE_PENDING_KEY" 2>/dev/null) || {
+            _warn "读取待确认 WARP 设备记录失败, 已中止提交"
+            return 1
+        }
+    else
+        pending=""
+    fi
     [ -n "$pending" ] || return 0
     pending_id=$(printf '%s' "$pending" | jq -r '.id // empty' 2>/dev/null) || pending_id=""
     if ! [[ "$pending_id" =~ ^[A-Za-z0-9_.-]+$ ]]; then
         _warn "待确认的 WARP 设备记录无法解析"
         return 1
     fi
-    old=$(_state_get "$WARP_DEVICE_STATE_KEY" 2>/dev/null) || old=""
+    if [ -e "$STATE_DIR/$WARP_DEVICE_STATE_KEY" ]; then
+        old=$(_state_get "$WARP_DEVICE_STATE_KEY" 2>/dev/null) || {
+            _warn "读取现用 WARP 设备记录失败, 暂不覆盖"
+            return 1
+        }
+    else
+        old=""
+    fi
     if [ -n "$old" ]; then
         old_id=$(printf '%s' "$old" | jq -r '.id // empty' 2>/dev/null) || old_id=""
         if ! [[ "$old_id" =~ ^[A-Za-z0-9_.-]+$ ]]; then
             _warn "现用 WARP 设备记录无法解析, 暂不覆盖"
             return 1
         fi
-        if [ "$old_id" != "$pending_id" ] && ! _warp_device_retire_json "$old"; then
-            _warn "旧 WARP 设备记录无法保存, 暂不提升新设备"
-            return 1
-        fi
     fi
     if ! _state_set "$WARP_DEVICE_STATE_KEY" "$pending"; then
         _warn "WARP 设备记录写入失败, 新设备信息仍保留在待确认记录中"
+        return 1
+    fi
+    if [ -n "$old" ] && [ "$old_id" != "$pending_id" ] && ! _warp_device_retire_json "$old"; then
+        # 先写 current 再退休, 失败时把 current 恢复为旧设备; 这样 retired 不会与
+        # 仍在使用的 current 重叠, 也不会留下"新设备已生效"的假象。
+        if _state_set "$WARP_DEVICE_STATE_KEY" "$old"; then
+            _warn "旧 WARP 设备记录无法保存, 已回滚到原设备"
+        else
+            _warn "旧 WARP 设备记录无法保存, 且当前设备回滚失败; 请人工检查 WARP 状态"
+        fi
         return 1
     fi
     _warp_device_drop "$WARP_DEVICE_PENDING_KEY" ||
