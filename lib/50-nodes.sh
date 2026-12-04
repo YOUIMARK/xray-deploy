@@ -2497,7 +2497,7 @@ _node_count() {
 # 输出字段以 US(\x1f) 分隔, 行尾 END; 调用方必须校验 END, 不匹配时回退逐文件。
 # 参数: [hysteria2|reality] — reality 匹配 protocol 含 reality 的所有变体。
 _node_rows() {
-    local want="${1:-}" f row rc=0
+    local want="${1:-}" f row batch rc=0
     local -a files=()
     [ -d "$NODES_DIR" ] || return 0
     for f in "$NODES_DIR"/*.json; do
@@ -2533,7 +2533,10 @@ _node_rows() {
         ]
         | join("\u001f") + "\u001fEND\n"
     '
-    if jq -j --arg want "$want" "$filter" "${files[@]}" 2>/dev/null; then
+    # 批量 jq 在遇到后续损坏文件前可能已输出部分节点; 必须先缓冲,
+    # 只有整批成功才落盘, 失败时丢弃部分输出再逐文件回退, 避免节点重复。
+    if batch=$(jq -j --arg want "$want" "$filter" "${files[@]}" 2>/dev/null); then
+        [ -z "$batch" ] || printf '%s\n' "$batch"
         return 0
     fi
     # 单文件损坏时批量 jq 整批失败; 逐文件回退, 保留一行占位以维持选择序号稳定。
@@ -4543,7 +4546,7 @@ _hy2_sync_derived() {
 # Reality分享链接从metadata重建；pqv取客户端verify，不泄露seed。
 _rebuild_reality_link() {
     local meta="$1" new_sni="${2:-}"
-    local uuid host port proto sni pk sid sid_present pqv name path flow
+    local uuid host port proto sni pk sid sid_present sid_empty_allowed pqv name path flow
     uuid=$(jq -r '.uuid // empty' "$meta")
     host=$(jq -r '.link_addr // empty' "$meta")
     port=$(jq -r '.port // empty' "$meta")
@@ -4553,6 +4556,7 @@ _rebuild_reality_link() {
     pk=$(jq -r '.public_key // empty' "$meta")
     sid=$(jq -r '.short_id // empty' "$meta")
     sid_present=$(jq -r 'has("short_id")' "$meta")
+    sid_empty_allowed=$(jq -r '(.short_id_empty_allowed // false) == true' "$meta")
     pqv=$(jq -r '.mldsa65_verify // empty' "$meta")
     flow=$(jq -r '.flow // empty' "$meta")
     name=$(jq -r '.name // empty' "$meta")
@@ -4560,6 +4564,11 @@ _rebuild_reality_link() {
     if [ -z "$uuid" ] || [ -z "$host" ] || [ -z "$port" ] || [ -z "$sni" ] \
        || [ -z "$pk" ] || [ "$sid_present" != "true" ] || [ -z "$name" ]; then
         _error "节点元数据缺少必要字段(uuid/link_addr/port/sni/public_key/short_id/name), 无法重建分享链接: $meta"
+        return 1
+    fi
+    # 空 shortId 只有在服务端 shortIds 显式包含 "" 时才合法; 缺失/空数组不能伪造 sid=。
+    if [ -z "$sid" ] && [ "$sid_empty_allowed" != "true" ]; then
+        _error "节点元数据 short_id 为空且未标记允许空 shortId, 无法重建分享链接: $meta"
         return 1
     fi
     # 分享链接参数与 direct/tunnel 拓扑无关, 不要求 reality_mode/tunnel_port:
@@ -4821,9 +4830,17 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
            else . end)
         | (if (($inb.streamSettings.realitySettings.serverNames[0] // "") == "") then . else .sni = $inb.streamSettings.realitySettings.serverNames[0] end)
         | (if ($proto | contains("reality")) then
-              # config 是唯一真相: shortIds 缺失/空数组都清除旧值, 空 shortId 仍可重建链接。
-              .short_id = (($inb.streamSettings.realitySettings.shortIds // [])[0] // "")
-           else del(.short_id) end)
+              # config 是唯一真相: 缺失/空数组删除旧 short_id; 只有显式 [""] 才允许空 sid。
+              (($inb.streamSettings.realitySettings.shortIds // []) as $sids
+               | if (($sids | type) == "array" and ($sids | length) > 0
+                     and (($sids[0] | type) == "string")) then
+                     .short_id = $sids[0]
+                     | (if $sids[0] == "" then .short_id_empty_allowed = true
+                        else del(.short_id_empty_allowed) end)
+                 else
+                     del(.short_id, .short_id_empty_allowed)
+                 end)
+           else del(.short_id, .short_id_empty_allowed) end)
         | (if $dpk == "" then . else .public_key = $dpk end)
         | (if (($proto == "vless-tcp-reality-vision") or ($proto == "vless-xhttp-reality")) then
               (if $dpqv == "" then del(.mldsa65_verify) else .mldsa65_verify = $dpqv end)

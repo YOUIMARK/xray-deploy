@@ -103,11 +103,14 @@ node_rows_batch_and_fallback() (
         [ "$end" = "END" ] || exit 1
         [ -n "$tag" ] && [ -n "$node_id" ] && [ -n "$name" ] || exit 1
     done || return 1
-    printf '{' > "$NODES_DIR/bad.json"
+    # 损坏文件排在全部有效文件之后: 批量 jq 会先输出有效节点再失败,
+    # 回退若重复输出, 这里的行数会从 61 变成 121。
+    printf '{' > "$NODES_DIR/zbad.json"
     out=$(_node_rows 2>/dev/null)
     rc=$?
     [ "$rc" -ne 0 ] || return 1
     [ "$(printf '%s\n' "$out" | awk 'END { print NR }')" -eq 61 ] || return 1
+    [ "$(printf '%s\n' "$out" | cut -d$'\x1f' -f1 | sort -u | awk 'END { print NR }')" -eq 61 ] || return 1
     # 协议过滤时损坏文件无法归类, 必须按旧行为跳过, 不能伪造一个 Hy2 节点。
     [ "$(_node_rows hysteria2 2>/dev/null | awk 'END { print NR }')" -eq 40 ]
 )
