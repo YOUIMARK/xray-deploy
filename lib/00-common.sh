@@ -526,10 +526,9 @@ _atomic_write_json() {
         _error "生成的 JSON 内容为空,已放弃写入: $target"
         return 1
     fi
-    # 语法校验(jq 可用时)。用 `jq -e .` 而非 `jq empty`: -e 让 null/false 也判失败,
-    # 空白输入返回 4, 从而拒绝"语法上没报错但没有内容"的情况。
+    # 目标文件必须恰好包含一个 JSON 值, 空白、null、false 也不允许提交。
     if command -v jq >/dev/null 2>&1; then
-        if ! jq -e . "$tmp" >/dev/null 2>&1; then
+        if ! jq -se 'length == 1 and .[0] != null and .[0] != false' "$tmp" >/dev/null 2>&1; then
             rm -f "$tmp"
             _error "生成的 JSON 语法不合法,已放弃写入"
             return 1
@@ -670,11 +669,11 @@ _config_write_merged() {   # <完整配置 JSON> [目标目录]
     [ -n "$content" ] || return 1
     # 顶层字段名会进入文件名, 必须在任何写入前整体校验, 避免 ../ 之类的路径穿越
     # 造成部分片段已替换、后续片段才失败的半写入。
-    if ! printf '%s' "$content" | jq -e '
-        type == "object"
-        and (keys | all(.[]; test("^[A-Za-z0-9_.-]+$")))
+    if ! printf '%s' "$content" | jq -se '
+        length == 1 and (.[0] | type == "object"
+            and (keys | all(.[]; test("\\A[A-Za-z0-9_.-]+\\z"))))
     ' >/dev/null 2>&1; then
-        _error "配置顶层字段名含非法字符(仅允许字母/数字/._-), 已拒绝写入"
+        _error "配置必须是单个 JSON 对象, 顶层字段名仅允许字母/数字/._-"
         return 1
     fi
     _config_layout_valid "$dir" repair || return 1

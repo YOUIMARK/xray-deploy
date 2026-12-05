@@ -2631,61 +2631,39 @@ _auto_tag_tagless_inbounds_write() {
     if ! _txn_allow_config_write; then
         return 1
     fi
-    # 一次性读取所有入站的 tag/port/listen, 减少 jq 调用
-    local inbounds_info
-    inbounds_info=$(_config_jq -c '[.inbounds | to_entries[] | {idx: .key, tag: (.value.tag // ""), port: (.value.port // 0), listen: (.value.listen // "")}]' 2>/dev/null) || {
-        _warn "启动期自动分配 inbound tag 失败: 无法解析 $CONFIG_DIR"
-        return 1
-    }
-    [ -z "$inbounds_info" ] || [ "$inbounds_info" = "[]" ] && return 0
-
-    local used_tags
-    used_tags=$(jq -r '.[] | select(.tag != "") | .tag' <<< "$inbounds_info" 2>/dev/null)
-
-    local tagged=0
-    local entry idx tag port listen new_tag
-    while IFS= read -r entry; do
-        [ -z "$entry" ] && continue
-        idx=$(jq -r '.idx' <<< "$entry")
-        tag=$(jq -r '.tag' <<< "$entry")
-        [ -n "$tag" ] && continue  # 已有 tag, 跳过
-
-        port=$(jq -r '.port' <<< "$entry")
-        listen=$(jq -r '.listen' <<< "$entry")
-
-        if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -gt 0 ] 2>/dev/null; then
-            new_tag="manual-${port}"
-        elif [ -n "$listen" ]; then
-            local sock_name
-            sock_name=$(basename "${listen%%,*}" | tr '[:upper:]' '[:lower:]' | sed 's/\.socket$/-socket/' | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//')
-            [ -z "$sock_name" ] && sock_name="sock-${idx}"
-            new_tag="manual-${sock_name}"
-        else
-            new_tag="manual-${idx}"
-        fi
-
-        # 去重: 已存在则追加 -2 -3 ...
-        local base="$new_tag" n=2
-        while grep -qxF "$new_tag" <<< "$used_tags"; do
-            new_tag="${base}-${n}"
-            n=$((n+1))
-        done
-        used_tags="${used_tags}"$'\n'"${new_tag}"
-
-        # 补tag原子写config但不重启；写失败中止启动维护。
-        local newcfg
-        newcfg=$(_config_jq --arg t "$new_tag" --argjson i "$idx" '.inbounds[$i].tag = $t') || {
-            _warn "启动期为 inbound[$idx] 生成 tag 失败"
-            return 1
-        }
-        _config_write_merged "$newcfg" || {
-            _warn "启动期写入 inbound tag 失败: $new_tag"
-            return 1
-        }
-        tagged=$((tagged+1))
-    done <<< "$(jq -c '.[]' <<< "$inbounds_info" 2>/dev/null)"
-
-    [ "$tagged" -gt 0 ] && _info "已自动给 ${tagged} 个无 tag 入站分配标识"
+    local result
+    # 先保留全部已有 tag，再按入站顺序分配；整批只写回一次。
+    result=$(_config_jq -r '
+        def tag: .tag // "" | tostring;
+        def tag_base($index):
+            (.port // 0 | tostring) as $port
+            | if $port | test("\\A[0-9]*[1-9][0-9]*\\z") then "manual-\($port)"
+              elif (.listen // "" | tostring) == "" then "manual-\($index)"
+              else (.listen | tostring | split(",")[0] | sub("/+$"; "") | (split("/")[-1] // "")
+                    | ascii_downcase
+                    | gsub("[^a-z0-9]+"; "-") | sub("^-"; "") | sub("-$"; "")) as $socket
+                   | if $socket == "" then "manual-sock-\($index)" else "manual-\($socket)" end
+              end;
+        . as $config
+        | .inbounds as $inbounds
+        | ($inbounds | map(select(tag == "")) | length) as $count
+        | select($count > 0)
+        | (reduce $inbounds[] as $inbound ({}; .[$inbound | tag] = true)) as $used
+        | reduce ($inbounds | keys[]) as $index ({inbounds: $inbounds, used: $used};
+            if .inbounds[$index] | tag == "" then
+                .used as $taken
+                | (.inbounds[$index] | tag_base($index)) as $base
+                | ({tag: $base, suffix: 2}
+                   | until($taken[.tag] != true; .tag = "\($base)-\(.suffix)" | .suffix += 1)
+                   | .tag) as $tag
+                | .inbounds[$index].tag = $tag | .used[$tag] = true
+            else . end)
+        | .inbounds as $tagged
+        | $count, ($config | .inbounds = $tagged | tojson)
+    ' 2>/dev/null) || { _warn "启动期自动分配 inbound tag 失败: 无法解析 $CONFIG_DIR"; return 1; }
+    [ -n "$result" ] || return 0
+    _config_write_merged "${result#*$'\n'}" || { _warn "启动期写入 inbound tag 失败"; return 1; }
+    _info "已自动给 ${result%%$'\n'*} 个无 tag 入站分配标识"
     return 0
 }
 

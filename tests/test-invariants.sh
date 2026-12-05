@@ -64,6 +64,39 @@ config_path_traversal_rejected() (
     [ ! -e "$CONFIG_DIR/99_zz" ]
 )
 
+config_rejects_stream_without_writing() (
+    local input
+    _atomic_write_json() { printf 'Unexpected write: %s\n' "$1" >&2; exit 1; }
+    for input in '{"log":{}}{"dns":{}}' '[1] {"log":{}}' '{"bad\n":1}'; do
+        if _config_write_merged "$input" 2>/dev/null; then
+            printf '意外接受配置: %s\n' "$input"
+            return 1
+        fi
+    done
+)
+
+auto_tag_batch_is_stable() (
+    local tagged before after
+    _txn_allow_config_write() { return 0; }
+    _config_write_merged '{"inbounds":[
+        {"tag":"manual-443"},{"tag":"manual-443-3"},
+        {"port":443},{"port":"443"},{"listen":"/var/run/Node.socket,0660"},
+        {"listen":"/var/run/NODE.socket/"},{"listen":"/"},{"tag":""}
+    ],"routing":{"rules":[{"inboundTag":["manual-443"]}]}}' || return 1
+    before=$(_config_merged) || return 1
+    _auto_tag_tagless_inbounds_write >/dev/null || return 1
+    after=$(_config_merged) || return 1
+    tagged=$(jq -c '.inbounds | map(.tag)' <<< "$after") || return 1
+    [ "$tagged" = '["manual-443","manual-443-3","manual-443-2","manual-443-4","manual-node-socket","manual-node-socket-2","manual-sock-6","manual-7"]' ] || return 1
+    jq -ne --argjson before "$before" --argjson after "$after" '
+        ($before | del(.inbounds[].tag)) == ($after | del(.inbounds[].tag))
+        and ($after.inbounds | map(.tag) | length == (unique | length))
+    ' >/dev/null || return 1
+    _config_write_merged() { return 1; }
+    _auto_tag_tagless_inbounds_write >/dev/null || return 1
+    [ "$(_config_merged)" = "$after" ]
+)
+
 atomic_write_keeps_old_on_invalid_json() (
     local target="$TMP/atomic.json" before
     _atomic_write_json "$target" '{"a":1}' || return 1
@@ -167,6 +200,10 @@ check '配置 write->merge 往返' config_roundtrip
 
 setup_case traversal
 check '配置字段名路径穿越整体拒绝' config_path_traversal_rejected
+check '非法字段和多份 JSON 在写入前整体拒绝' config_rejects_stream_without_writing
+
+setup_case tags
+check '批量补 tag 避开冲突且重复运行不写配置' auto_tag_batch_is_stable
 
 setup_case atomic
 check '原子写失败保留旧 JSON' atomic_write_keeps_old_on_invalid_json
