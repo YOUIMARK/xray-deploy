@@ -161,6 +161,64 @@ def test_parser_total_function():
     check("parse_link 只抛 ParseError", True)
 
 
+def rejects_link(link):
+    try:
+        MODULE.parse_link(link)
+    except MODULE.ParseError:
+        return True
+    return False
+
+
+def test_socks_credential_encodings():
+    # d35aa9c, 1f96694, 306842d, 512a761: 认证分段、编码分隔符和 Base64 斜杠。
+    for _ in range(CASES):
+        suffix = "".join(RNG.choices("a:/@%+#?中", k=RNG.randrange(12)))
+        user = "us"
+        secret = "ab?" + suffix  # "us:ab?" 末尾的 Base64 字符是 /。
+        target = authority(host_value(), RNG.randint(1, 65535))
+        encoded_user = user + ":" + suffix
+        auth_blob = base64.b64encode(f"{user}:{secret}".encode()).decode()
+        for auth, expected_user in (
+            (f"{quote_tag(encoded_user)}:{quote_tag(secret)}", encoded_user),
+            (quote_tag(f"{user}:{secret}"), user),
+            (auth_blob.replace("=", "%3D"), user),
+        ):
+            link = f"socks5://{auth}@{target}"
+            settings = MODULE.parse_link(link)["outbound"]["settings"]
+            actual = settings.get("user"), settings.get("pass")
+            check("SOCKS 认证编码保持同一凭据", actual == (expected_user, secret), repr(link))
+        control = f"socks5://{user}:{quote_tag(secret)}/@{target}"
+        check("SOCKS 普通凭据拒绝裸斜杠", rejects_link(control), repr(control))
+
+
+def test_cleartext_transport_vision_requires_encryption():
+    # 0b17710: security=none 时仍允许 VLESS 内置加密携带 Vision。
+    # 用 xray vlessenc 生成的 X25519 客户端参数，仅供测试。
+    encryption = "mlkem768x25519plus.native.0rtt.sq7TiaEuYhiNAM6RLboEGSWTppqlQl0_MNPWHRbuXBU"
+    for _ in range(CASES):
+        target = authority(host_value(), RNG.randint(1, 65535))
+        transport, expected_network = RNG.choice((("tcp", "raw"), ("xhttp&mode=auto&path=%2Fapi", "xhttp")))
+        flow = RNG.choice(("xtls-rprx-vision", "xtls-rprx-vision-udp443"))
+        link = f"vless://{UUID}@{target}?security=none&type={transport}&flow={flow}&encryption="
+        outbound = MODULE.parse_link(link + quote_tag(encryption))["outbound"]
+        settings, stream = outbound["settings"], outbound["streamSettings"]
+        check("VLESS Vision 保留内置加密与传输", (
+            settings["flow"], settings["encryption"], stream["security"], stream.get("network", "raw")
+        ) == (flow, encryption, "none", expected_network), repr(outbound))
+        check("VLESS Vision 拒绝无加密链路", rejects_link(link + "none"), link)
+
+
+def test_fullwidth_punctuation_boundary():
+    # 9e34dcd, b603e1d, 8634775, 29e59ec: 全角标点同时可能是 tag 内容或链接分隔符。
+    for _ in range(CASES):
+        suffix = "".join(RNG.choices("测试，；", k=RNG.randrange(1, 8))) + RNG.choice("，；")
+        first = make_link(RNG.choice(PROTOCOLS), "") + "节点" + suffix
+        second = make_link(RNG.choice(PROTOCOLS), "next")
+        delimiter = RNG.choice("，；") + RNG.choice(("", " ", "\t", "\u3000"))
+        actual = MODULE.collect_links(first + delimiter + second)
+        check("全角标点只切分后一条链接", actual == [first, second], repr(actual))
+
+
 def shell_percent_encode(values):
     bash = shutil.which("bash")
     jq = shutil.which("jq")
@@ -231,6 +289,9 @@ def main():
         test_nested_base64,
         test_parse_batch_preserves_tags,
         test_parser_total_function,
+        test_socks_credential_encodings,
+        test_cleartext_transport_vision_requires_encryption,
+        test_fullwidth_punctuation_boundary,
         test_shell_url_encode_roundtrip,
     ]
     for test in tests:

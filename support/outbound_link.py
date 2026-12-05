@@ -1568,23 +1568,11 @@ def append_link(links, value):
 
 def split_line_links(line):
     links = []
-    rest = line
-    current = ""
-    while rest:
-        match = SCHEME_RE.search(rest)
-        if match:
-            scheme = match.group(0)
-            before = rest[:match.start()]
-            if current:
-                append_link(links, current + before)
-            elif before:
-                append_link(links, before)
-            current = scheme
-            rest = rest[match.end():]
-        else:
-            current += rest
-            rest = ""
-    append_link(links, current)
+    start = 0
+    for match in SCHEME_RE.finditer(line):
+        append_link(links, line[start:match.start()])
+        start = match.start()
+    append_link(links, line[start:])
     return links
 
 
@@ -1611,7 +1599,7 @@ def collect_links(text):
         depth += 1
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # 中文逗号/分号只在其后紧跟协议前缀时才是分隔符，避免切断未转义的 tag
-    text = re.sub(r"[，；](?=\s*" + SCHEME_RE.pattern + r")", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"[，；]\s*(?=" + SCHEME_RE.pattern + r")", "\n", text, flags=re.IGNORECASE)
     for line in text.split("\n"):
         if line:
             links.extend(split_line_links(line))
