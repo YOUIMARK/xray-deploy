@@ -193,11 +193,12 @@ def test_socks_credential_encodings():
 
 def test_cleartext_transport_vision_requires_encryption():
     # 0b17710: security=none 时仍允许 VLESS 内置加密携带 Vision。
+    # 用 xray vlessenc 生成的 X25519 客户端参数，仅供测试。
+    encryption = "mlkem768x25519plus.native.0rtt.sq7TiaEuYhiNAM6RLboEGSWTppqlQl0_MNPWHRbuXBU"
     for _ in range(CASES):
         target = authority(host_value(), RNG.randint(1, 65535))
         transport, expected_network = RNG.choice((("tcp", "raw"), ("xhttp&mode=auto&path=%2Fapi", "xhttp")))
         flow = RNG.choice(("xtls-rprx-vision", "xtls-rprx-vision-udp443"))
-        encryption = f"mlkem768:seed{RNG.randrange(65536)}:verify123"
         link = f"vless://{UUID}@{target}?security=none&type={transport}&flow={flow}&encryption="
         outbound = MODULE.parse_link(link + quote_tag(encryption))["outbound"]
         settings, stream = outbound["settings"], outbound["streamSettings"]
