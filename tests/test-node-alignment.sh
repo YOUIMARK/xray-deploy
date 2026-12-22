@@ -11,6 +11,7 @@ trap 'case "$TMP" in "${TMPDIR:-/tmp}"/tmp.*) rm -rf "$TMP" ;; esac' EXIT
 DEPLOY_DIR="$TMP"
 CONFIG_DIR="$TMP/confs" BACKUP_DIR="$TMP/state/backup"
 . "${NODE_ALIGNMENT_NODES_MODULE:-$ROOT/lib/50-nodes.sh}"
+_xray_supports() { return 1; } # 模拟稳定版的二进制带宽单位
 . "$ROOT/lib/51-reality-pq.sh"
 NODES_DIR="$TMP/nodes" CERT_DIR="$TMP/certs" STATE_DIR="$TMP/state"
 mkdir -p "$NODES_DIR" "$CERT_DIR" "$STATE_DIR"

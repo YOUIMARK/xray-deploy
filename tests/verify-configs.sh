@@ -35,6 +35,7 @@ trap cleanup EXIT
 # 只 source 模块: 主入口绝不能被执行。
 source "$repo/lib/00-common.sh"
 source "$repo/lib/20-xray-core.sh"
+source "$repo/lib/35-warp.sh"
 source "$repo/lib/50-nodes.sh"
 DEPLOY_DIR="$scratch/deploy"
 BIN_DIR="$DEPLOY_DIR/bin"
@@ -186,6 +187,11 @@ if inbound=$(_render_template "$repo/templates/vless-xhttp-cdn.server.jsonc") \
    && assert_field "$inbound" '.streamSettings.xhttpSettings.path' "$R_PATH" \
    && assert_field "$inbound" '.streamSettings.xhttpSettings.mode' auto; then
     check_rendered xhttp-cdn-path-ampersand "$inbound"
+    # 旧核心可忽略 extra 中的 h2Params，解析通过不代表运行时已启用。
+    h2_inbound=$(jq -c '.streamSettings.xhttpSettings.extra = {
+        h2Params:{maxConcurrentStreams:128,maxReadFrameSize:32768},xPaddingBytes:"100-1000"
+    }' <<< "$inbound")
+    check_rendered xhttp-h2params-extra-compat "$h2_inbound"
 else
     record FAIL 'xhttp-cdn-path-ampersand (rendered path/mode differs or render failed)'
 fi
@@ -323,11 +329,13 @@ for mode in plain salamander gecko brutal; do
     hy="$inbound"
 done
 
-# 核心 Bandwidth.Bps 用二进制单位; Build 要求 >=65536 bytes/s, 不是文档里的 65535 bps。
+# 两种单位均要求至少 65536 字节/秒。可用独立预期值校验主线与同版本号的发布包。
+base=${XRAY_TEST_BANDWIDTH_BASE:-$(_hy2_bandwidth_base)}
 for rate in 1kbps 0.01mbps 10kbps 65534bps 65535bps 100kbps 524287bps 511.999kbps 0.499999mbps \
-            524288bps 512kbps 0.5mbps '.5 MBPS' 524288 '512 kb'; do
+            524288bps 512kbps 0.5mbps '.5 MBPS' 524288 '512 kb' 524.288kbps 0.524288mbps; do
     case "$rate" in
-        524288bps|512kbps|0.5mbps|'.5 MBPS'|524288|'512 kb') expected=0 ;;
+        524288bps|524288|524.288kbps|0.524288mbps) expected=0 ;;
+        512kbps|0.5mbps|'.5 MBPS'|'512 kb') expected=0; if [[ $base == 1000 ]]; then expected=1; fi ;;
         *) expected=1 ;;
     esac
     validator_rc=0
@@ -372,6 +380,7 @@ for scenario in forceDown ordinaryUp ordinaryDown; do
         omit=0
         case "$rate_case" in
             1kbps|65535bps|524287bps) expected=1 ;;
+            512kbps|0.5mbps) if [[ $base == 1000 ]]; then expected=1; fi ;;
             # 空串语义等于"未设置"; 生产从不写空带宽字段, 故与 absent 一样省略字段, 避免与 helper 的 '' 语义错配。
             absent|'') rate=''; omit=1 ;;
         esac
@@ -422,6 +431,33 @@ for scenario in forceDown ordinaryUp ordinaryDown; do
         fi
     done
 done
+
+# 用临时 P-256 密钥模拟设备和对端，沿用注册流程的 SEC1 DER / PEM 格式。
+warp_masque_config() (
+    _warp_domain_strategy() { printf 'UseIPv4'; }
+    openssl ecparam -name prime256v1 -genkey -noout -out "$scratch/device.pem" || return 1
+    openssl ec -in "$scratch/device.pem" -outform DER 2>/dev/null |
+        openssl base64 -A > "$scratch/device.b64" || return 1
+    openssl ecparam -name prime256v1 -genkey -noout |
+        openssl pkey -pubout > "$scratch/peer.pem" || return 1
+    jq -n --rawfile key "$scratch/device.b64" --rawfile peer "$scratch/peer.pem" '{
+        privateKey:$key,response:{config:{peers:[{public_key:$peer}],
+            interface:{addresses:{v4:"172.16.0.2",v6:"2606:4700:110:8a36::2"}}}}
+    }' > "$scratch/masque.json" || return 1
+    _warp_normalize_masque "$scratch/masque.json" free | _warp_build_outbound |
+        jq -ce 'select(.protocol == "masque" and .tag == "warp" and .streamSettings.tlsSettings.alpn == ["h2"])
+            | {outbounds:[.],routing:{rules:[{type:"field",network:"tcp,udp",outboundTag:"warp"}]}}'
+)
+if masque=$(warp_masque_config) && _config_write_merged "$masque" "$scratch/warp-confs"; then
+    record PASS 'warp-masque P-256 config generation'
+    if _xray_version_at_least "$core_version" 26.10.31; then
+        test_confdir warp-masque "$scratch/warp-confs"
+    else
+        record SKIP 'warp-masque (core below supported baseline 26.10.31)'
+    fi
+else
+    record FAIL 'warp-masque (key generation, normalization or config write failed)'
+fi
 
 printf 'RESULT: %s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]

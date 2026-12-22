@@ -18,11 +18,22 @@ PROTOCOLS=(
 # ---------------------------------------------------------------------------
 # 带宽参数: 校验与格式化
 # ---------------------------------------------------------------------------
-# 发布核心按 1024 倍单位转为字节/秒；上下行非零时至少 65536，force 上行必须非零。
+# 旧核心按 1024 换算, 新核心按 1000 换算。也供分享链接批量导入使用。
+_hy2_bandwidth_base() {
+    local rc=0
+    _xray_supports decimal_brutal || rc=$?
+    case "$rc" in
+        0) printf 1000 ;;
+        1) printf 1024 ;;
+        *) _error "无法确认核心带宽单位, 请检查核心可执行文件"; return 1 ;;
+    esac
+}
+
+# 上下行非零时至少 65536 字节/秒, force 上行必须非零。
 # 不把微小正数截断为零当作不限速；只有输入数值零可免除最低速率。
 # 依据: infra/conf/transport_method.go Bandwidth.Bps 与 transport_internet.go Build。
 _hy2_brutal_rate_valid() {
-    local v="${1,,}" required="${2:-false}" rate unit mul
+    local v="${1,,}" required="${2:-false}" rate unit base=1 exponent
     if [ -z "$v" ]; then
         [ "$required" != "true" ]
         return $?
@@ -30,14 +41,15 @@ _hy2_brutal_rate_valid() {
     [[ "$v" =~ ^[[:space:]]*([0-9]+([.][0-9]*)?|[.][0-9]+)[[:space:]]*([a-z]*)[[:space:]]*$ ]] || return 1
     rate="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[3]}"
     case "$unit" in
-        ''|b|bps) mul=1 ;;
-        k|kb|kbps) mul=1024 ;;
-        m|mb|mbps) mul=1048576 ;;
-        g|gb|gbps) mul=1073741824 ;;
-        t|tb|tbps) mul=1099511627776 ;;
+        ''|b|bps) exponent=0 ;;
+        k|kb|kbps) exponent=1 ;;
+        m|mb|mbps) exponent=2 ;;
+        g|gb|gbps) exponent=3 ;;
+        t|tb|tbps) exponent=4 ;;
         *) return 1 ;;
     esac
-    jq -en --arg rate "$rate" --argjson mul "$mul" --arg required "$required" \
+    if (( exponent )); then base=$(_hy2_bandwidth_base) || return 1; fi
+    jq -en --arg rate "$rate" --argjson mul "$((base ** exponent))" --arg required "$required" \
         '((($rate | tonumber) * $mul | floor) / 8 | floor) as $bps |
          $bps >= 65536 or (($rate | tonumber) == 0 and $required != "true")' >/dev/null 2>&1
 }
@@ -2011,7 +2023,7 @@ _render_template() {
     }
 }
 
-# 配置修改入口：闸门→锁→备份→jq→原子替换→verified restart；失败恢复旧配置。
+# 配置修改入口：闸门→锁→jq→备份→原子替换→verified restart；失败恢复旧配置。
 _mutate_config() {
     # 未收敛 reset journal 阻断常规写入；避免覆盖恢复现场。
     if declare -F _reset_journal_path >/dev/null 2>&1 && [ -e "$(_reset_journal_path 2>/dev/null)" ]; then
@@ -2035,9 +2047,16 @@ _mutate_config_write() {
     if ! _txn_allow_config_write; then
         return 1
     fi
-    if ! _backup_config; then
-        _error "配置备份失败,中止操作"
-        return 1
+    # 菜单确认期间可能发生核心切换, 在 config → core 双锁内复核。
+    if [[ ${1:-} == --require-capability ]]; then
+        _xray_supports "$2" || { _error "当前核心不支持 $2 或探测失败, 未修改配置"; return 1; }
+        shift 2
+    elif [[ ${1:-} == --check-brutal ]]; then
+        if [[ -n "$2" ]] && ! _xray_probe "$XRAY_BIN" run -test -format json -c stdin: <<< "$2" >/dev/null; then
+            _error "当前核心无法接受所选出口的 Brutal 带宽, 已取消导入"
+            return 1
+        fi
+        shift 2
     fi
     # 用户 filter 是最后一个参数, 其余是 jq 选项 —— 原样转给 _config_jq(它在合并视图上跑 jq)
     local content user_filter="${!#}"
@@ -2050,6 +2069,8 @@ _mutate_config_write() {
         return 1
     fi
     [ -n "$content" ] || { _error "生成的配置为空"; return 1; }
+    # 过期快照、无效过滤器等拒绝路径不应覆盖上一次可恢复的备份。
+    _backup_config || { _error "配置备份失败,中止操作"; return 1; }
     # 拆回 confs(逐字段原子写)。有文件写失败时现场可能半新半旧, 直接用本次备份整体恢复。
     if ! _config_write_merged "$content"; then
         _error "配置写入失败, 正在回滚"
@@ -2133,7 +2154,7 @@ _commit_reality_node_txn() {    # <tag> <tunnel_json> <reality_json> <tunnel_tag
 # Hy2证书snapshot/生成和config+metadata提交同锁域；共享 $CERT_DIR/$tag 不能被并发覆盖。
 # 失败先恢复证书，无法恢复返回2且保留快照；提交后不得撤销正在引用的证书。
 _commit_hy2_node_txn() {
-    _with_config_lock _commit_hy2_node_txn_locked "$@"
+    _with_config_lock _with_config_write_barrier _commit_hy2_node_txn_locked "$@"
 }
 _commit_hy2_node_txn_locked() {
     local tag="$1" name="$2" addr="$3" port="$4" listen="$5" auth="$6" sni="$7" self_signed="$8" self_domain="$9"
@@ -2141,11 +2162,11 @@ _commit_hy2_node_txn_locked() {
     local congestion="$1" brutal_up="$2" brutal_down="$3" obfs_type="$4" obfs_pw="$5" obfs_size="$6" cert_file="$7" key_file="$8"
     if { [ "$congestion" = "brutal" ] || [ "$congestion" = "force-brutal" ]; } &&
        { ! _hy2_brutal_rate_valid "$brutal_up" || ! _hy2_brutal_rate_valid "$brutal_down"; }; then
-        _error "brutal 上下行须为有效速率: 0/回车不限, 非零至少 512 kbps (0.5 mbps)"
+        _error "brutal 上下行须为有效速率: 0/回车不限, 非零至少 524288 bps"
         return 1
     fi
     if [ "$congestion" = "force-brutal" ] && ! _hy2_force_brutal_up_valid "$brutal_up"; then
-        _error "force-brutal 服务器上传至少 524288 bps (512 kbps / 0.5 mbps)"
+        _error "force-brutal 服务器上传至少 524288 bps"
         return 1
     fi
 
@@ -4338,7 +4359,7 @@ _add_hysteria2() {
     case "${cc_choice:-1}" in
         2|3)
             [ "${cc_choice}" = "3" ] && congestion="force-brutal" || congestion="brutal"
-            echo -e "  ${YELLOW}${congestion} 带宽格式: 100 mbps / 10m / 1g; 非零上下行至少 512 kbps (0.5 mbps), force-brutal 上传必须非零${NC}"
+            echo -e "  ${YELLOW}${congestion} 带宽格式: 100 mbps / 10m / 1g; 非零上下行至少 524288 bps, force-brutal 上传必须非零${NC}"
             while :; do
                 read -rp "  上传带宽 (服务器→客户端, brutal 回车不限): " brutal_up || return 1
                 brutal_up=$(_normalize_bandwidth "$brutal_up")
@@ -4346,13 +4367,13 @@ _add_hysteria2() {
                    { [ "$congestion" != "force-brutal" ] || _hy2_force_brutal_up_valid "$brutal_up"; }; then
                     break
                 fi
-                _error "上传须为有效速率: 非零至少 512 kbps (0.5 mbps), force-brutal 不允许空/零"
+                _error "上传须为有效速率: 非零至少 524288 bps, force-brutal 不允许空/零"
             done
             while :; do
                 read -rp "  下载带宽 (客户端→服务器, 0/回车不限): " brutal_down || return 1
                 brutal_down=$(_normalize_bandwidth "$brutal_down")
                 _hy2_brutal_rate_valid "$brutal_down" && break
-                _error "下载须为有效速率: 0/回车不限, 非零至少 512 kbps (0.5 mbps)"
+                _error "下载须为有效速率: 0/回车不限, 非零至少 524288 bps"
             done
             ;;
     esac

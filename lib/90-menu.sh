@@ -1457,7 +1457,8 @@ _hy2_txn_check_node() {
 
 # Hysteria2: 切换 brutal / bbr
 _hy2_congestion_txn() {
-    _with_config_lock _hy2_congestion_txn_locked "$@"
+    # 带宽单位依赖当前核心。配置提交、元数据同步和失败恢复须使用同一核心。
+    _with_config_lock _with_config_write_barrier _hy2_congestion_txn_locked "$@"
 }
 
 _hy2_congestion_txn_locked() {
@@ -1474,11 +1475,11 @@ _hy2_congestion_txn_locked() {
             case "$new_cc" in bbr|brutal|force-brutal) ;; *) _error "无效拥塞模式: $new_cc"; return 1 ;; esac
             if [ "$new_cc" != "bbr" ] &&
                { ! _hy2_brutal_rate_valid "$up" || ! _hy2_brutal_rate_valid "$down"; }; then
-                _error "brutal 上下行须为有效速率: 0/回车不限, 非零至少 512 kbps (0.5 mbps)"
+                _error "brutal 上下行须为有效速率: 0/回车不限, 非零至少 524288 bps"
                 return 1
             fi
             if [ "$new_cc" = "force-brutal" ] && ! _hy2_force_brutal_up_valid "$up"; then
-                _error "force-brutal 服务端上传至少 524288 bps (512 kbps / 0.5 mbps)"
+                _error "force-brutal 服务端上传至少 524288 bps"
                 return 1
             fi
             if [ "$new_cc" = "bbr" ] && [ "$new_cc" = "$cur_cc" ] && [ "$new_cc" = "$config_cc" ]; then
@@ -1518,11 +1519,11 @@ _hy2_congestion_txn_locked() {
             [ -n "$effective_up" ] || effective_up=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null)
             [ -n "$effective_down" ] || effective_down=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null)
             if ! _hy2_brutal_rate_valid "$effective_up" || ! _hy2_brutal_rate_valid "$effective_down"; then
-                _error "brutal 上下行须为有效速率: 0 不限, 非零至少 512 kbps (0.5 mbps)"
+                _error "brutal 上下行须为有效速率: 0 不限, 非零至少 524288 bps"
                 return 1
             fi
             if [ "$config_cc" = "force-brutal" ] && ! _hy2_force_brutal_up_valid "$effective_up"; then
-                _error "force-brutal 服务端上传至少 524288 bps (512 kbps / 0.5 mbps)"
+                _error "force-brutal 服务端上传至少 524288 bps"
                 return 1
             fi
             if ! _mutate_config --arg t "$tag" --arg up "$effective_up" --arg down "$effective_down" \
@@ -1613,9 +1614,9 @@ _hy2_toggle_brutal() {
     esac
     local brutal_up="" brutal_down="" txn_rc
     if [ "$new_cc" != "bbr" ]; then
-        echo -e "  ${YELLOW}${new_cc} 格式: 100 mbps / 10m / 1g; 0/回车不限, 非零上下行至少 512 kbps (0.5 mbps)${NC}"
+        echo -e "  ${YELLOW}${new_cc} 格式: 100 mbps / 10m / 1g; 0/回车不限, 非零上下行至少 524288 bps${NC}"
         if [ "$new_cc" = "force-brutal" ]; then
-            read -rp "  服务端上传带宽 (至少 512 kbps / 0.5 mbps): " brutal_up || return
+            read -rp "  服务端上传带宽 (至少 524288 bps): " brutal_up || return
         else
             read -rp "  服务端上传带宽 (回车不限): " brutal_up || return
         fi
@@ -1696,8 +1697,8 @@ _hy2_adjust_bandwidth() {
     local cur_up cur_down
     cur_up=$(jq -r '.brutal_up // empty' "$meta"); cur_down=$(jq -r '.brutal_down // empty' "$meta")
     echo -e "  当前: 上传=${CYAN}${cur_up:-不限}${NC}  下载=${CYAN}${cur_down:-不限}${NC}"
-    echo -e "  ${YELLOW}格式: 100 mbps / 10m / 1g; 0 不限, 非零上下行至少 512 kbps (0.5 mbps), 回车保持不变${NC}"
-    [ "$cur_cc" != "force-brutal" ] || _tip "服务端上传至少 512 kbps (0.5 mbps)"
+    echo -e "  ${YELLOW}格式: 100 mbps / 10m / 1g; 0 不限, 非零上下行至少 524288 bps, 回车保持不变${NC}"
+    [ "$cur_cc" != "force-brutal" ] || _tip "服务端上传至少 524288 bps"
     local new_up new_down
     read -rp "  新上传带宽: " new_up
     read -rp "  新下载带宽: " new_down

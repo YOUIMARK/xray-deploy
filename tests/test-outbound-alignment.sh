@@ -31,8 +31,10 @@ fi
     BACKUP_DIR="$DEPLOY_DIR/backups"
     STATE_DIR="$DEPLOY_DIR/state"
     mkdir -p "$CONFIG_DIR" "$BACKUP_DIR" "$STATE_DIR"
+    . "$ROOT/lib/20-xray-core.sh"
     . "$ROOT/lib/50-nodes.sh"
     . "$ROOT/lib/52-outbounds.sh"
+    _xray_supports() { return 1; } # 模拟稳定版的二进制带宽单位
 
     _info() { :; }
     _tip() { :; }
@@ -180,6 +182,33 @@ fi
         .[0].outbound.streamSettings.xhttpSettings.extra.xPaddingBytes == "100-1000"
         and .[0].outbound.streamSettings.xhttpSettings.extra.xPaddingPlacement == "query"
     '
+
+    # 默认 CDN 导出保持稳定版格式。已有链接的 extra 由地址/端口改写原样保留。
+    xhttp_roundtrip() (
+        local url params encoded candidate
+        jq -n --arg uuid "$UUID" '{protocol:"vless-xhttp-cdn",uuid:$uuid,name:"H2 Test",
+            host:"cdn.example.com",path:"/api?a=1&b=2"}' > "$TMP/h2-meta.json" || return 1
+        url=$(_rebuild_cdn_link "$TMP/h2-meta.json") || return 1
+        _outbound_parse_batch "$url" || return 1
+        jq -e '.[0].tag == "H2 Test" and (.[0].outbound.streamSettings.xhttpSettings ==
+            {host:"cdn.example.com",path:"/api?a=1&b=2",mode:"auto"})' <<< "$_OB_BATCH" || return 1
+
+        params='{"h2Params":{"maxConcurrentStreams":128,"maxReadFrameSize":32768},"xPaddingBytes":"100-1000"}'
+        encoded=$(jq -rn --arg value "$params" '$value | @uri') || return 1
+        url="${url%%#*}&extra=${encoded}#${url#*#}"
+        url=$(_rewrite_link_addr "$url" '2001:db8::1') || return 1
+        url=$(_rewrite_link_port "$url" 443 8443) || return 1
+        _outbound_parse_batch "$url" || return 1
+        candidate=$(jq -ce --argjson params "$params" '
+            select(length == 1 and .[0].tag == "H2 Test") | .[0].outbound
+            | select(.settings.address == "2001:db8::1" and .settings.port == 8443
+                and .streamSettings.xhttpSettings == {host:"cdn.example.com",path:"/api?a=1&b=2",mode:"auto",extra:$params})
+            | [. + {tag:"h2-roundtrip"}]' <<< "$_OB_BATCH") || return 1
+        _outbound_commit "$candidate" || return 1
+        _config_jq -e --argjson expected "$candidate" '
+            [.outbounds[] | select(.tag == "h2-roundtrip")] == $expected'
+    )
+    check 'XHTTP CDN export, h2Params link rewrite, import and config roundtrip' xhttp_roundtrip
 
     link="vless://${UUID}@example.com:443?encryption=none&security=tls&type=ws&path=%2Fws&host=cdn.example.com&sni=cdn.example.com&ed=2048#WS-Export"
     parse_ok 'WebSocket ed path' "$link" '
@@ -518,6 +547,8 @@ fi
     parse_fail 'Hysteria2 unknown congestion rejected' \
         'hysteria2://pass@hy.example.com:443?sni=hy.example.com&congestion=cubic' \
         'congestion'
+    parse_fail 'Hysteria2 force-brutal requires upload' \
+        'hy2://pass@hy.example.com:443?congestion=force-brutal&up=0&down=20' '非零上行'
     parse_ok 'Hysteria2 obfs password keeps literal plus' \
         'hysteria2://pass@hy.example.com:443?sni=hy.example.com&obfs=salamander&obfs-password=a+b' '
         .[0].outbound.streamSettings.finalmask.udp[0].settings.password == "a+b"

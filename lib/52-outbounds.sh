@@ -58,7 +58,11 @@ _outbound_parse_batch() {
         return 1
     }
 
-    result=$(printf '%s' "$text" | "$python" "$_OB_SUPPORT_DIR/outbound_link.py" --batch)
+    local base=1024
+    case "${text,,}" in
+        *hy2://*|*hysteria2://*) base=$(_hy2_bandwidth_base 2>/dev/null) || base=unknown ;;
+    esac
+    result=$(printf '%s' "$text" | XD_BANDWIDTH_BASE="$base" "$python" "$_OB_SUPPORT_DIR/outbound_link.py" --batch)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         error=$(printf '%s' "$result" | jq -r '.error // empty' 2>/dev/null) || error=''
@@ -198,12 +202,14 @@ _outbound_prompt_tag() {
 
 # 原子追加出口; tag 重复/占用在实际写入时由 jq 复核, 不依赖上游检查。
 _outbound_commit() {
-    local obs="$1"
-    printf '%s' "$obs" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1 || {
+    local obs="$1" probe
+    probe=$(jq -r "$XRAY_BRUTAL_PROBE_JQ"'
+        if type == "array" and length > 0 then {outbounds:.} | brutal_probe
+        else error("候选出口无效") end' <<< "$obs") || {
         _error "候选出口无效"
         return 1
     }
-    _mutate_config --argjson obs "$obs" '
+    _mutate_config --check-brutal "$probe" --argjson obs "$obs" '
         . as $cfg
         | ($cfg.outbounds // []) as $cur
         | if ($cur | type) != "array" then error("当前配置的 outbounds 不是数组")

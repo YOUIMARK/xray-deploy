@@ -9,6 +9,7 @@ import base64
 import binascii
 import ipaddress
 import json
+import os
 import re
 import sys
 
@@ -1345,6 +1346,10 @@ def mport_normalize(raw):
     return ",".join(out)
 
 
+# 仅由调用脚本根据实际核心的单位探测结果指定。独立调用沿用稳定版。
+BANDWIDTH_BASE = {"1000": 1000, "1024": 1024}.get(os.getenv("XD_BANDWIDTH_BASE", "1024"))
+
+
 def brutal_rate_valid(value, required=False):
     if not value:
         return not required
@@ -1355,15 +1360,13 @@ def brutal_rate_valid(value, required=False):
     if not match:
         return False
     rate = float(match.group(1))
-    multiplier = {
-        "": 1, "b": 1, "bps": 1,
-        "k": 1024, "kb": 1024, "kbps": 1024,
-        "m": 1048576, "mb": 1048576, "mbps": 1048576,
-        "g": 1073741824, "gb": 1073741824, "gbps": 1073741824,
-        "t": 1099511627776, "tb": 1099511627776, "tbps": 1099511627776,
-    }.get(match.group(2))
-    if multiplier is None:
+    unit = re.fullmatch(r"([kmgt]?)(?:b|bps)?", match.group(2))
+    if not unit:
         return False
+    exponent = {"": 0, "k": 1, "m": 2, "g": 3, "t": 4}[unit.group(1)]
+    if exponent and rate and BANDWIDTH_BASE is None:
+        fail("无法确认核心带宽单位，请检查核心或改用 bps")
+    multiplier = (BANDWIDTH_BASE or 1) ** exponent
     bps = int(rate * multiplier) // 8
     return bps >= 65536 or (rate == 0 and not required)
 
@@ -1378,7 +1381,8 @@ def bandwidth_value(value, label):
     if unit not in ("b", "bps", "k", "kb", "kbps", "m", "mb", "mbps", "g", "gb", "gbps", "t", "tb", "tbps"):
         fail(label + "单位无效")
     if not brutal_rate_valid(number + " " + unit, False):
-        fail(label + "非零时至少 512 kbps (0.5 mbps)")
+        minimum = "524.288 kbps" if BANDWIDTH_BASE == 1000 else "512 kbps (0.5 mbps)"
+        fail(label + "非零时至少 " + minimum)
     if float(number) == 0:
         return ""
     return number + " " + unit
@@ -1494,6 +1498,8 @@ def parse_hysteria2(link):
                     quic["brutalDown"] = down_value
     elif up is not None or down is not None:
         fail("Hysteria2 的 up/down 必须同时提供")
+    if congestion == "force-brutal" and "brutalUp" not in quic:
+        fail("Hysteria2 force-brutal 需要非零上行带宽")
 
     udp_idle = int_get(query, "Hysteria2 udpIdleTimeout", 0, 600, ("udpidletimeout",))
     if udp_idle == 1:

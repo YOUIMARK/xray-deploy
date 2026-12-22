@@ -11,6 +11,7 @@ trap 'rm -rf "${TMP:?}"' EXIT
     . "$ROOT/lib/00-common.sh"
     . "$ROOT/lib/50-nodes.sh"
     . "$ROOT/lib/90-menu.sh"
+    _xray_supports() { [[ $1 == decimal_brutal && ${decimal:-no} == yes ]]; }
 
     DEPLOY_DIR="$TMP/deploy"
     CONFIG_DIR="$DEPLOY_DIR/confs"
@@ -97,6 +98,14 @@ trap 'rm -rf "${TMP:?}"' EXIT
         "$TMP/writes" "$TMP/before-inbounds.json" "$CONFIG_DIR/07_inbounds.json" \
         "$TMP/before-meta.json" "$META"
 
+    fixture bbr '45 mbps'
+    decimal=yes
+    invoke congestion force-brutal '0.5 mbps' ''
+    check '主线拒绝二进制单位边界' eq "$RC" 1
+    check '主线拒绝时不修改任何文件' test ! -s "$TMP/writes"
+    decimal=no
+    invoke congestion force-brutal '0.5 mbps' ''
+    check '稳定版继续接受原带宽' eq "$RC" 0
     fixture bbr '45 mbps'
     invoke congestion force-brutal '60 mbps' ''
     check 'valid force bandwidth commits' eq "$RC" 0

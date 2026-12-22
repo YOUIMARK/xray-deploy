@@ -485,6 +485,38 @@ trap cleanup EXIT
     check 'core rollback settles as no-core when snapshot and live binary are both gone' core_binary_lost
     check 'core rollback still blocks when only the binary snapshot is gone' core_binary_backup_lost
 
+    # 使用真实账本/文件替换/恢复路径, 只模拟服务状态和版本输出。
+    switch_after_preflight() (
+        local scenario="$1" stage
+        fixture "switch-$scenario"
+        CONFIG_DIR="$DEPLOY_DIR/confs"
+        stage="$BIN_DIR/.xray-dl.switch"
+        mkdir -p "$CONFIG_DIR" "$stage" || return 1
+        printf '%s' '{"outbounds":[{"protocol":"freedom"}]}' > "$CONFIG_DIR/08_outbounds.json"
+        printf '#!/bin/sh\necho "Xray 26.11.9 (fixture)"\n' > "$stage/xray"
+        chmod +x "$stage/xray" || return 1
+        RUNNING=true
+        _ensure_xray_symlink() { :; }
+        _create_xray_service() { :; }
+        case "$scenario" in
+            restart) RESTART_FAIL=1 ;;
+            mismatch) : ;; # 首次重启成功, 但 _xray_current_version 仍返回旧版本
+            preflight) printf '%s' '{"version":{"min":"26.12.1"}}' > "$CONFIG_DIR/15_version.json" ;;
+        esac
+        _install_or_switch_xray_locked preview "$stage" v26.11.9 && return 1
+        if [[ $scenario == preflight ]]; then
+            [[ $RESTARTS == 0 && -f $stage/xray && ! -s $TMP/fsync ]] || return 1
+        else
+            [[ $RESTARTS == 2 && ! -e $stage/xray ]] || { cat "$TMP/messages"; return 1; }
+        fi
+        [[ $RUNNING == true && $(cat "$XRAY_BIN") == binary-original &&
+            $(_state_get version) == 26.9.8 && $(_state_get channel) == stable &&
+            $(readlink "$UNIT") == /dev/null ]] && old_dat && settled
+    )
+    check '预检拒绝时不写账本、不停服' switch_after_preflight preflight
+    check '通过预检后重启失败恢复旧核心、服务及状态' switch_after_preflight restart
+    check '重启后版本不匹配也回滚' switch_after_preflight mismatch
+
     min_version_rejection() (
         local channel="$1" tag="$2" dir="$TMP/min-version-$1"
         rm -rf "$dir"; mkdir -p "$dir"
@@ -728,7 +760,7 @@ trap cleanup EXIT
         rm -f "$UNIT"
         printf 'unit-original' > "$UNIT"
         printf '{"service_preexisted":true}\n' > "$STATE_DIR/coretxn.json"
-        XRAY_CORE_TXN_ID=snapshot-test
+        XRAY_CORE_TXN_ID='snapshot-test'
         export XRAY_CORE_TXN_ID
         _xray_service_enable_state() { printf 'disabled'; }
         cp() { printf 'wrong-snapshot' > "$3"; return 0; }

@@ -1430,6 +1430,164 @@ _geo_extra_delete() {
     return 0
 }
 
+# 只取可管理出站的防火墙快照。锁内重算并比较, 防止按过期序号覆盖并发修改。
+FIREWALL_VIEW_JQ='
+def fw_view:
+    .outbounds | to_entries | map(select(.value.protocol == "freedom" or .value.protocol == "direct") |
+        {index: .key, tag: .value.tag, protocol: .value.protocol,
+         via: .value.streamSettings.sockopt.dialerProxy,
+         rules: .value.settings.firewall, legacy: .value.settings.finalRules});
+'
+
+# 自定义 allow 先于核心默认规则。仅允许明确的公网网段, 保守覆盖
+# common/geodata/consts.go 的私网和特殊用途地址, 包括跨越这些网段的前缀。
+_firewall_public_target() {
+    python3 - "$1" <<'PY'
+import ipaddress as ip
+import sys
+
+try:
+    target = ip.ip_network(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if target.version == 4:
+    excluded = """0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
+        172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.52.193.0/24 192.88.99.0/24
+        192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3"""
+else:
+    if not target.subnet_of(ip.ip_network("2000::/3")):
+        sys.exit(1)
+    excluded = "2001::/23 2001:db8::/32 2002::/16 3fff::/20"
+sys.exit(any(target.overlaps(ip.ip_network(net)) for net in excluded.split()))
+PY
+}
+
+_firewall_add() {
+    local action="$1" ip="" port="" network="" first last
+    read -rp "  目标 IP 或 CIDR (放行必填公网地址, 阻断可留空): " ip || return 1
+    if [[ -n "$ip" ]] && { [[ "$ip" == '!'* || "$ip" == geoip:* || "$ip" == ext:* ]] || ! _route_ip_token_valid "$ip"; }; then
+        _warn "无效 IP 或 CIDR"; return 1
+    fi
+    if [[ "$action" == allow ]] && ! _firewall_public_target "$ip"; then
+        _warn "放行仅接受明确的公网 IP 或对齐的公网 CIDR"; return 1
+    fi
+    read -rp "  目标端口或范围 (如 80-90, 留空不限): " port || return 1
+    if [[ -n "$port" ]]; then
+        first=${port%%-*}; last=${port#*-}
+        if ! _validate_port "$first" || ! _validate_port "$last" || (( first > last )); then
+            _warn "无效端口范围"; return 1
+        fi
+    fi
+    read -rp "  网络 (tcp/udp, 留空不限): " network || return 1
+    case "$network" in tcp|udp|'') ;; *) _warn "无效网络"; return 1 ;; esac
+    [[ -n "$ip$port$network" ]] || { _warn "请至少指定一个匹配条件"; return 1; }
+    jq -cn --arg action "$action" --arg ip "$ip" --arg port "$port" --arg network "$network" '
+        {action: $action, ip: [$ip], port: $port, network: $network}
+        | with_entries(select(.value != "" and .value != [""]))'
+}
+
+_firewall_commit() {
+    local before="$1" rules="$2"
+    _mutate_config --require-capability firewall --argjson before "$before" --argjson rules "$rules" "$FIREWALL_VIEW_JQ"'
+        if (fw_view | map(select(.index == $before.index))) != [$before] then
+            error("出站或规则已变化, 请重新选择")
+        elif any($rules[]; (.action | ascii_downcase) == "allow") and
+             any(.outbounds[]; (.protocol | ascii_downcase) == "vless" and .settings.reverse != null) then
+            error("VLESS 反向连接默认全部阻断, 不能设置放行例外")
+        else .outbounds[$before.index] |= (
+            if ($rules | length) == 0 then del(.settings.firewall, .settings.finalRules)
+            else .settings.firewall = $rules end)
+        end'
+}
+
+_firewall_edit() {
+    local before="$1" op="$2" rules count sel idx dest level rule ans
+    rules=$(jq -c '.rules // .legacy // []' <<< "$before") || return 1
+    count=$(jq 'length' <<< "$rules") || return 1
+    if [[ "$op" != 7 ]] && jq -e '.legacy != null or (.via // "") != ""' <<< "$before" >/dev/null; then
+        _warn "存在旧版 finalRules 或 dialerProxy, 仅可查看或恢复默认策略"; return 1
+    fi
+    case "$op" in
+        2|3)
+            local action=block
+            [[ "$op" == 3 ]] && action=allow
+            rule=$(_firewall_add "$action") || return 1
+            echo "  追加到末尾: $rule"
+            rules=$(jq -c --argjson rule "$rule" '. + [$rule]' <<< "$rules") || return 1 ;;
+        4|5|6)
+            read -rp "  规则编号 (0 取消): " sel || return 0
+            [[ -n "$sel" && "$sel" != 0 ]] || return 0
+            idx=$(_xd_index_from_choice "$sel" "$count") || { _warn "无效编号"; return 1; }
+            case "$op" in
+                4) rules=$(jq -c --argjson i "$idx" 'del(.[$i])' <<< "$rules") || return 1 ;;
+                5) read -rp "  移至第几条: " sel || return 0
+                   dest=$(_xd_index_from_choice "$sel" "$count") || { _warn "无效位置"; return 1; }
+                   rules=$(jq -c --argjson i "$idx" --argjson j "$dest" '
+                       .[$i] as $r | del(.[$i]) | .[:$j] + [$r] + .[$j:]' <<< "$rules") || return 1 ;;
+                6) jq -e --argjson i "$idx" '.[$i].action == "block"' <<< "$rules" >/dev/null || {
+                       _warn "只能设置阻断规则日志"; return 1; }
+                   read -rp "  日志等级 (none/debug/info/warning/error): " level || return 0
+                   case "$level" in none|debug|info|warning|error) ;; *) _warn "无效等级"; return 1 ;; esac
+                   rules=$(jq -c --argjson i "$idx" --arg level "$level" '.[$i].logLevel = $level' <<< "$rules") || return 1 ;;
+            esac ;;
+        7) _warn "将删除该出站全部 firewall 和 finalRules, 恢复核心默认策略"
+           rules='[]' ;;
+        *) _warn "无效选项"; return 1 ;;
+    esac
+    # 移动或删除阻断规则可能使后面的手写放行例外首次生效。
+    if [[ "$op" == 4 || "$op" == 5 ]]; then
+        local targets target
+        targets=$(jq -r '.[] | select((.action | ascii_downcase) == "allow") |
+            if (.ip | type) == "array" and (.ip | length) > 0 then .ip[]
+            else .ip end | if type == "string" and length > 0 then . else "*" end' <<< "$rules") || return 1
+        if [[ -n "$targets" ]]; then
+            while IFS= read -r target; do
+                _firewall_public_target "$target" || {
+                    _warn "操作可能使非公网放行规则生效, 已取消"; return 1; }
+            done <<< "$targets"
+        fi
+    fi
+    read -rp "  确认应用并重启 Xray? [y/N]: " ans || return 0
+    [[ "$ans" == y || "$ans" == Y ]] || return 0
+    _firewall_commit "$before" "$rules" || { _error "防火墙修改失败"; return 1; }
+    _success "出站防火墙已更新"
+}
+
+_firewall_menu() {
+    local list count sel idx before op
+    _config_edit_preflight "管理出站防火墙" || return 1
+    if ! _xray_supports firewall; then
+        _warn "当前核心不支持 Freedom Firewall"; return 1
+    fi
+    list=$(_config_jq -c "${FIREWALL_VIEW_JQ}fw_view") || return 1
+    count=$(jq 'length' <<< "$list") || return 1
+    (( count )) || { _info "没有 Freedom 出站"; return 0; }
+    jq -r 'to_entries[] | "  [\(.key+1)] \(.value.tag // "无标签") (\(.value.protocol))"' <<< "$list" || return 1
+    read -rp "  选择出站 (0 返回): " sel || return 0
+    [[ -n "$sel" && "$sel" != 0 ]] || return 0
+    idx=$(_xd_index_from_choice "$sel" "$count") || { _warn "无效编号"; return 1; }
+    while :; do
+        before=$(jq -ce --argjson i "$idx" '.[$i]' <<< "$list") || return 1
+        echo "  自定义规则按顺序首次命中生效, 未命中沿用核心默认策略。"
+        jq -r 'if (.via // "") != "" then "  dialerProxy 已启用, 核心忽略防火墙" else empty end,
+            if .legacy != null then "  存在旧版 finalRules (firewall 优先)" else empty end,
+            ((.rules // .legacy // []) | if length == 0 then "  无自定义规则"
+             else to_entries[] | "  [\(.key+1)] \(.value|tojson)" end)' <<< "$before" || return 1
+        echo "  [1] 刷新查看  [2] 新增阻断  [3] 新增放行  [4] 删除"
+        echo "  [5] 排序      [6] 阻断日志  [7] 恢复默认  [0] 返回"
+        read -rp "  请选择: " op || return 0
+        case "$op" in
+            0|'') return 0 ;;
+            1) ;;
+            *) _firewall_edit "$before" "$op" || : ;;
+        esac
+        list=$(_config_jq -c "${FIREWALL_VIEW_JQ}fw_view") || return 1
+        jq -e --argjson i "$idx" --argjson b "$before" '
+            .[$i] | .index == $b.index and .tag == $b.tag and .protocol == $b.protocol' <<< "$list" >/dev/null || {
+            _warn "出站已变化, 请重新选择"; return 1; }
+    done
+}
+
 # 分流设置主菜单: 路由规则与规则集(geodata)的查看/添加/删除/恢复/精简。
 # Geo 数据本身的更新与数据源切换在 [9] 子菜单, 避免主菜单堆十几项。
 _split_menu() {
@@ -1464,6 +1622,9 @@ _split_menu() {
         echo -e "  ${GREEN}[7]${NC} 恢复默认路由规则"
         echo -e "  ${GREEN}[8]${NC} 精简规则(小内存优化)"
         echo -e "  ${GREEN}[9]${NC} Geo 数据管理(更新/自动更新/数据源)"
+        if _xray_supports firewall; then
+            echo -e "  ${GREEN}[10]${NC} Freedom 出站防火墙"
+        fi
         echo -e "  ${GREEN}[0]${NC} 返回"
         echo
         read -rp "  请选择: " choice || return 0
@@ -1477,6 +1638,7 @@ _split_menu() {
             7) _route_restore_default_flow ;;
             8) _route_slim_flow ;;
             9) _geo_data_menu; continue ;;
+            10) _firewall_menu ;;
             0) return ;;
             *) _warn "无效" ;;
         esac
@@ -1536,7 +1698,7 @@ _dns_parallel_label() {
     esac
 }
 
-# 参数同 _config_jq(filter 最后)。
+# 参数与 _mutate_config 一致。
 _dns_apply() {
     [ "$#" -ge 1 ] || return 1
     _config_edit_preflight "修改 DNS 配置" || return 1
@@ -1559,6 +1721,25 @@ _dns_view() {
     fi
     _config_jq '.dns // null' 2>/dev/null || _warn "读取 DNS 配置失败"
     return 0
+}
+
+# 新 URI 只接受主机与可选端口。要求 IPv6 使用方括号, 避免末段被误读为端口。
+_dns_udp_uri_valid() {
+    local addr="${1#*://}" host port
+    if [[ "$addr" =~ ^\[([^]]+)\](:([0-9]+))?$ ]]; then
+        host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]}
+        _is_ipv6_literal "$host" || return 1
+    elif [[ "$addr" =~ ^([^:]+)(:([0-9]+))?$ ]]; then
+        host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]}
+        if [[ "$host" =~ ^[0-9.]+$ ]]; then
+            _validate_listen "$host" || return 1
+        else
+            _validate_domain "$host" || [[ "$host" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
+        fi
+    else
+        return 1
+    fi
+    [[ -z "$port" ]] || _validate_port "$port"
 }
 
 _dns_set_servers() {
@@ -1585,8 +1766,31 @@ _dns_set_servers() {
         *) _warn "无效选择"; return 1 ;;
     esac
     _dns_split_servers "$addr" || { _warn "地址为空, 已取消"; return 1; }
-    local -a json_servers=() item
+    local -a json_servers=() capability=()
+    local item udp_supported=0 host
+    _xray_supports udp_dns && udp_supported=1
     for item in "${DNS_SERVER_VALUES[@]}"; do
+        case "${item,,}" in
+            udp://*|udp+local://*)
+                if [ "$udp_supported" -eq 0 ]; then
+                    _warn "当前核心不支持 UDP DNS URI, 请使用普通 IP 地址"
+                    return 1
+                fi
+                _dns_udp_uri_valid "$item" || { _warn "UDP DNS 地址无效, IPv6 请使用 [地址]:端口 格式"; return 1; }
+                capability=(--require-capability udp_dns)
+                ;;
+        esac
+        if [ "$udp_supported" -eq 1 ] && { [[ "${item,,}" == udp://* ]] || _validate_listen "$item"; }; then
+            read -rp "  UDP DNS $item 默认经 Xray 路由, 是否使用本地直连模式(udp+local://)? [y/N]: " local_mode || return 0
+            case "$local_mode" in
+                y|Y)
+                    host="${item#*://}"
+                    if _is_ipv6_literal "$host"; then host="[$host]"; fi
+                    item="udp+local://$host"
+                    capability=(--require-capability udp_dns)
+                    ;;
+            esac
+        fi
         if [ "$manual" -eq 1 ]; then
             case "$item" in
                 https://*)
@@ -1616,7 +1820,7 @@ _dns_set_servers() {
     servers_json=$(printf '%s\n' "${json_servers[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))') || {
         _error "生成 DNS 上游失败, 已取消"; return 1
     }
-    _dns_apply --argjson s "$servers_json" '.dns = ((.dns | if type == "object" then . else {} end) + {servers: $s})' || return 1
+    _dns_apply "${capability[@]}" --argjson s "$servers_json" '.dns = ((.dns | if type == "object" then . else {} end) + {servers: $s})' || return 1
     _success "DNS 上游已更新为: $(IFS=', '; printf '%s' "${json_servers[*]}")"
 }
 

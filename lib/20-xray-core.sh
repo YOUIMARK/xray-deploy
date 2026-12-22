@@ -112,6 +112,128 @@ _xray_version_at_least() {
     return 0
 }
 
+# 即使指定 stdin:, Xray 仍会合并环境变量指定的 confdir。隔离环境且限制持锁时间。
+_xray_probe() {
+    local -a limit=()
+    if command -v timeout >/dev/null 2>&1; then limit=(timeout -s KILL 8); fi
+    env -i PATH="$PATH" "${limit[@]}" "$@" 2>&1
+}
+
+# 主线与正式版可能同版本。只解析内置最小配置, 不加载用户配置、证书或 Geo。
+# 未知字段可能被忽略, 必须匹配特定错误, 不能把任意失败当成支持。
+_xray_supports() {  # <能力> [当前或 staging 二进制]
+    local bin="${2:-$XRAY_BIN}" config expected output rc=0
+    [ -x "$bin" ] || return 2
+    case "$1" in
+        firewall)
+            config='{"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"xd-probe"}]}}]}'
+            expected='unknown action: xd-probe' ;;
+        udp_dns)
+            config='{"dns":{"servers":["udp+local://"]}}'
+            expected='missing UDP nameserver host' ;;
+        decimal_brutal)
+            config='{"outbounds":[{"protocol":"freedom","streamSettings":{"finalmask":{"quicParams":{"congestion":"brutal","brutalUp":"512kbps"}}}}]}'
+            expected='BrutalUp must be at least 65536 bytes per second' ;;
+        legacy_nested)
+            config='{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]}'
+            expected='' ;;
+        legacy_mux)
+            config='{"outbounds":[{"protocol":"freedom","mux":{"enabled":true,"xudpProxyUDP443":"xd-probe"}}]}'
+            expected='unknown "xudpProxyUDP443": xd-probe' ;;
+        multiplex)
+            config='{"outbounds":[{"protocol":"vless","settings":{"multiplex":{"maxInnerConns":"xd-probe"}}}]}'
+            expected='multiplex.maxInnerConns' ;;
+        *) return 2 ;;
+    esac
+    output=$(_xray_probe "$bin" run -test -format json -c stdin: <<< "$config") || rc=$?
+    if [[ $rc == 0 && "$output" == *'Configuration OK.'* ]]; then
+        [[ -z "$expected" ]]
+        return
+    fi
+    # 23 是核心的配置拒绝码。超时、崩溃及无关诊断都不能用来推断带宽单位。
+    [[ $rc == 23 && -n "$expected" && "$output" == *"$expected"* ]] || return 2
+    return 0
+}
+
+# 速率按批次验证, 只把带宽和拥塞算法传给核心。复用在切换和导入两个路径。
+XRAY_BRUTAL_PROBE_JQ='
+    def brutal_probe:
+        [(.inbounds[]?, .outbounds[]?) | .streamSettings.finalmask.quicParams? | objects |
+            select(.brutalUp != null or .brutalDown != null or .congestion == "force-brutal") |
+            {brutalUp,brutalDown,congestion}] | unique | select(length > 0) |
+        map({protocol:"freedom",streamSettings:{finalmask:{quicParams:.}}}) | {outbounds:.} | tojson;
+'
+
+# 只提取下标、字段名和速率, 不输出节点密钥或 DNS URL。
+_xray_compat_checks() {
+    _config_jq -r --arg target "${1#v}" "$XRAY_BRUTAL_PROBE_JQ"'
+        def ver: split(".") | map(if test("^[0-9]+$") then tonumber else error("版本分量无效") end)
+            | . + [0,0,0] | .[:3] + [if any(.[3:][]; . != 0) then 1 else 0 end];
+        ($target|ver) as $v |
+        def check($key; $path): [$key,$path] | @tsv;
+        def outbound:
+            .key as $i | .value | (.protocol | ascii_downcase) as $p |
+            (.settings // {}) as $s | "outbounds[\($i)]" as $o |
+            (if ($p == "vless" or $p == "vmess") then
+                (if ($s | has("vnext")) then check("legacy_nested"; $o+".settings.vnext") else empty end),
+                (if $s.multiplex != null then check("multiplex"; $o+".settings.multiplex") else empty end)
+             elif (["trojan","http","socks","shadowsocks"] | index($p)) != null and ($s | has("servers")) then
+                check("legacy_nested"; $o+".settings.servers")
+             elif $p == "freedom" or $p == "direct" then
+                (if $s.firewall != null then check("firewall"; $o+".settings.firewall") else empty end),
+                (if $s.finalRules != null then check("deprecated"; $o+".settings.finalRules → firewall") else empty end),
+                (if ($s.proxyProtocol // 0) != 0 then check("deprecated"; $o+".settings.proxyProtocol → proxy-protocol") else empty end),
+                (if $v >= [26,11,9] and any(($s.firewall // $s.finalRules // [])[]; .blockDelay != null)
+                 then check("warn"; $o+" 规则 blockDelay → delay") else empty end),
+                (if $v < [26,11,9] and any(($s.finalRules // [])[]; .delay != null or (.logLevel // "") != "")
+                 then check("invalid"; $o+".settings.finalRules 中的 delay/logLevel 需要 26.11.9 及以上") else empty end),
+                (if any(($s.finalRules // [])[]; .reply != null) and $s.firewall == null
+                 then check("firewall"; $o+".settings.finalRules[].reply") else empty end),
+                (if $v >= [26,11,9] and any(($s.firewall // $s.finalRules // [])[];
+                    (.action|ascii_downcase) != "block" and (.blockDelay != null or .delay != null or (.logLevel // "") != ""))
+                 then check("invalid"; $o+" 非 block 规则不能设置 delay、blockDelay 或 logLevel") else empty end)
+             else empty end),
+            (if .mux.enabled == true then check("legacy_mux"; $o+".mux") else empty end);
+        (if (.version.min // "") != "" and (.version.min|ver) > $v then check("invalid"; "低于 version.min") else empty end),
+        (if (.version.max // "") != "" and (.version.max|ver) < $v then check("invalid"; "超过 version.max") else empty end),
+        (if any(.dns.servers[]?; (if type == "object" then .address else . end) | strings | test("^udp([+]local)?://";"i"))
+         then check("udp_dns"; "dns.servers 中的 UDP URI") else empty end),
+        ((.outbounds // []) | to_entries[] | outbound),
+        (brutal_probe | "brutal\t" + .)
+    '
+}
+
+_xray_preflight() {  # <staging 二进制> <目标 tag>, 在核心锁内、创建账本前运行
+    local bin="$1" tag="$2" checks key field rc=0 kind
+    local -A supported=()
+    checks=$(_xray_compat_checks "$tag" 2>/dev/null) || {
+        _error "无法读取配置或解析版本约束, 已取消核心切换"; return 1; }
+    while IFS=$'\t' read -r kind field; do
+        key=$kind
+        case "$kind" in
+            '') continue ;;
+            invalid) _error "$tag: $field"; rc=1; continue ;;
+            warn) _warn "$tag: $field"; continue ;;
+            brutal)
+                # 只让目标核心校验速率, 避免重复解释不同版本的带宽单位。
+                if ! _xray_probe "$bin" run -test -format json -c stdin: <<< "$field" >/dev/null; then
+                    _error "$tag 不接受当前 Brutal 带宽, 请检查上下行速率 (非零至少 524288 bps)"; rc=1
+                fi
+                continue ;;
+            deprecated) key=firewall ;;
+        esac
+        if [[ -z "${supported[$key]:-}" ]]; then
+            if _xray_supports "$key" "$bin"; then supported[$key]=yes; else supported[$key]=no; fi
+        fi
+        if [[ "$kind" == deprecated ]]; then
+            if [[ "${supported[$key]}" == yes ]]; then _warn "$tag 已弃用 $field"; fi
+        elif [[ "${supported[$key]}" != yes ]]; then
+            _error "$tag 不支持或无法确认支持 $field, 请先调整配置"; rc=1
+        fi
+    done <<< "$checks"
+    return "$rc"
+}
+
 # 展示用版本: 优先 state 缓存, 缺失时回读 binary 并回填; 不作为安装/升级判据。
 _xray_cached_version() {
     local ver=""
@@ -288,6 +410,12 @@ _xray_stage_release() {
         return 1
     fi
 
+    # 部分 unzip 实现不会保留执行位。预检在替换正式文件之前使用暂存副本。
+    if [ -L "$tmp_dir/xray" ] || ! chmod +x "$tmp_dir/xray"; then
+        _error "暂存的 Xray 二进制不可执行"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
     # 取件到此为止: 共享状态(二进制/服务)一律留到阶段二的锁内处理。
     printf '%s' "$tmp_dir"
     return 0
@@ -1509,6 +1637,13 @@ _install_or_switch_xray_locked() {
         _tip "请先按提示处理: $(_xray_core_journal_path) / $(_xray_core_blocked_path)"
         return 1
     fi
+    # 空配置同样要在停服前排除错误架构、不可执行或版本与下载目标不符的包。
+    local banner
+    if ! banner=$(_xray_probe "$staged/xray" version </dev/null) || [[ $banner != "Xray ${tag#v} "* ]]; then
+        _error "暂存核心不可执行或与目标 $tag 不符, 已取消切换"
+        return 1
+    fi
+    _xray_preflight "$staged/xray" "$tag" || return 1
     cur=$(_xray_current_version 2>/dev/null) || cur=""
     prev_channel=$(_state_get channel 2>/dev/null) || prev_channel=""
 
@@ -1571,8 +1706,8 @@ _install_or_switch_xray_locked() {
     # 任一步失败, 账本仍处于 restart_verified, 统一走 recovery: 它会停止新实例、恢复
     # binary/service/runtime, 并按 journal 中的 old_state_version/old_channel 恢复两份旧状态。
     # 不能把已写入一份 state 的现场标成 committed, 否则磁盘核心与显示状态永久分裂。
-    if [ -z "$newv" ]; then
-        _xray_core_abort_locked "无法读取新核心版本, 拒绝提交 version/channel 状态"
+    if [ "$newv" != "${tag#v}" ]; then
+        _xray_core_abort_locked "切换后未能确认核心版本为 $tag, 拒绝提交 version/channel 状态"
         return 1
     fi
     if ! _state_set channel "$channel" || [ "$(_state_get channel 2>/dev/null)" != "$channel" ]; then
