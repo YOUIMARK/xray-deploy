@@ -415,7 +415,15 @@ route_slim_buffer() (
     _route_slim_geo_rules || return 1
     _config_jq -e --argjson low "$XRAY_LOWMEM_BUFFER_KB" --arg tag "$XRAY_PRIVATE_BLOCK_RULE_TAG" '
         (.policy.levels["0"].bufferSize == $low)
-        and (([.routing.rules[] | select((.ruleTag? // "") == $tag)] | length) == 1)
+        # 固定 v2fly/geoip 29cda5e 的 text/private.txt，离线核对精简后的完整规则。
+        and ([.routing.rules[] | select(.ruleTag? == $tag)] == [{
+            ruleTag:$tag, outboundTag:"block", ip:[
+                "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+                "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+                "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+                "203.0.113.0/24", "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8"
+            ]
+        }])
         and (([.routing.rules[] | select(.domain? != null or .ip? != null)] | length) == 1)
         and (([.routing.rules[] | select(.inboundTag? != null)] | length) == 1)' >/dev/null || return 1
 

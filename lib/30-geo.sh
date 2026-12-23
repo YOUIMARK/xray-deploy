@@ -1441,6 +1441,8 @@ def fw_view:
 
 # 自定义 allow 先于核心默认规则。仅允许明确的公网网段, 保守覆盖
 # common/geodata/consts.go 的私网和特殊用途地址, 包括跨越这些网段的前缀。
+# 2001:4:112::/48 是 Xray 核心明确未列入 private 的 AS112-v6 公网段,
+# 允许其自身及子网, 仍拒绝跨越该段的更大前缀。
 _firewall_public_target() {
     python3 - "$1" <<'PY'
 import ipaddress as ip
@@ -1455,6 +1457,9 @@ if target.version == 4:
         172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.52.193.0/24 192.88.99.0/24
         192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3"""
 else:
+    as112 = ip.ip_network("2001:4:112::/48")
+    if target.subnet_of(as112):
+        sys.exit(0)
     if not target.subnet_of(ip.ip_network("2000::/3")):
         sys.exit(1)
     excluded = "2001::/23 2001:db8::/32 2002::/16 3fff::/20"
@@ -1464,12 +1469,12 @@ PY
 
 _firewall_add() {
     local action="$1" ip="" port="" network="" first last
-    read -rp "  目标 IP 或 CIDR (放行必填公网地址, 阻断可留空): " ip || return 1
+    read -rp "  目标 IP 或 CIDR (放行必填公网地址, AS112-v6 可用 2001:4:112::/48 及其子网, 阻断可留空): " ip || return 1
     if [[ -n "$ip" ]] && { [[ "$ip" == '!'* || "$ip" == geoip:* || "$ip" == ext:* ]] || ! _route_ip_token_valid "$ip"; }; then
         _warn "无效 IP 或 CIDR"; return 1
     fi
     if [[ "$action" == allow ]] && ! _firewall_public_target "$ip"; then
-        _warn "放行仅接受明确的公网 IP 或对齐的公网 CIDR"; return 1
+        _warn "放行仅接受明确的公网 IP 或对齐的公网 CIDR（Xray 特殊用途地址仍受保护，AS112-v6 仅允许 2001:4:112::/48 及其子网）"; return 1
     fi
     read -rp "  目标端口或范围 (如 80-90, 留空不限): " port || return 1
     if [[ -n "$port" ]]; then

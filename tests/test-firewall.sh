@@ -59,6 +59,12 @@ verify '.outbounds[2].settings | has("firewall") | not'
 for ip in '' 0.0.0.0/0 8.0.0.0/6 127.0.0.1 169.254.169.254 192.52.193.1 ::/0 ::ffff:127.0.0.1 fc00::/7 2001:db8::1 '!1.1.1.1' geoip:cn; do
     reject _firewall_add allow <<< "$ip"$'\n443\ntcp'
 done
+for ip in 2001:4:112::/48 2001:4:112::1 2001:4:112:1::/64; do
+    _firewall_add allow <<< "$ip"$'\n443\ntcp' >/dev/null
+done
+for ip in 2001:4:111::/48 2001:4:113::/48 2001:4:112::/47; do
+    reject _firewall_add allow <<< "$ip"$'\n443\ntcp'
+done
 _firewall_add allow <<< $'2606:4700::/32\n\n' >/dev/null
 for port in 0 65536 90-80 01 1-2-3; do
     reject _firewall_add block <<< $'\n'"$port"$'\ntcp'
