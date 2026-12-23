@@ -254,7 +254,7 @@ route_inbound_ownership() (
     chmod +x "$XRAY_BIN"
     _config_write_merged "$(jq -nc --arg v "$XRAY_CORE_MIN_VERSION" --arg u "$ROUTE_USER_RULE_TAG" '{
         version:{min:$v,max:""},
-        inbounds:[{tag:"node-a"},{tag:"node-b"}],
+        inbounds:[{tag:"node-a"},{tag:"node-b"},{tag:"reality-tunnel-node.8d0a47c5a6eaf33d"}],
         outbounds:[{tag:"proxy",protocol:"vless"}],
         routing:{rules:[
             {inboundTag:["node-a"],outboundTag:"direct"},

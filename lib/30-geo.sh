@@ -469,7 +469,13 @@ def xd_rule($r):
     ["network", $r.network?], ["protocol", $r.protocol?],
     ["inboundTag", $r.inboundTag?], ["sourceIP", $r.sourceIP?],
     ["sourcePort", $r.sourcePort?], ["user", $r.user?] ]
-  | map(select(.[1] != null) | "\(.[0])=\([.[1]] | xd_values)")
+  | map(select(.[1] != null)
+      | (if .[0] == "inboundTag" then
+           (if (.[1] | type) == "array" then .[1] else [.[1]] end
+            | map(select(type == "string" and (startswith("reality-tunnel-node.") | not))))
+         else [.[1]] end) as $values
+      | select(($values | length) > 0)
+      | "\(.[0])=\($values | xd_values)")
   | if length == 0 then "(无匹配字段)" else join(" ") end;
 (.routing.rules // []) as $rs
 | "  规则总数: \($rs | length)    排序: \(.routing.domainStrategy // "AsIs")",
@@ -653,7 +659,9 @@ _route_inbound_has_block_fallback() {   # <tag>
 # 列出带 tag 的入站; 选中项输出到 stdout, 列表和提示走 stderr。
 _route_pick_inbound() {
     local values="" count="" i="" tag="" choice="" idx=""
-    values=$(_config_jq -c '[.inbounds[]? | .tag | select(type == "string" and length > 0)] | unique') || return 1
+    values=$(_config_jq -c '[.inbounds[]? | .tag
+        | select(type == "string" and length > 0)
+        | select(startswith("reality-tunnel-node.") | not)] | unique') || return 1
     count=$(printf '%s' "$values" | jq 'length') || return 1
     if [ "$count" -eq 0 ]; then
         _warn "当前没有带 tag 的入站, 无法按 inboundTag 匹配"
