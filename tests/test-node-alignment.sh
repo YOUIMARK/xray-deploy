@@ -395,7 +395,8 @@ reality_fixture() {
              settings:{($key):"site.example",rewritePort:443,allowedNetwork:"tcp"}}
         ] + (if $shared then [{tag:"xd-reality-xhttp-9443",protocol:"vless",port:9443,
              streamSettings:{network:"xhttp",security:"reality",realitySettings:{target:$peer,serverNames:["site.example"]}}}] else [] end)),
-         routing:{rules:[{type:"field",inboundTag:["reality-tunnel-node.00000000000000a1"],domain:["full:site.example"],outboundTag:"direct"}]}}
+         routing:{rules:[{type:"field",inboundTag:["reality-tunnel-node.00000000000000a1"],domain:["full:site.example"],outboundTag:"direct"},
+                         {type:"field",inboundTag:["xd-reality-vision-443"],outboundTag:"USA-Verizon1"}]}}
     ' > "$DEPLOY_DIR/config-before.json"
     _config_write_merged "$(cat "$DEPLOY_DIR/config-before.json")" || return 1
     for tag in xd-reality-vision-443 xd-reality-xhttp-9443; do
@@ -418,7 +419,8 @@ for addr_key in address rewriteAddress; do
         check "$label A metadata keeps tunnel identity" jq -e '.tag == "xd-reality-vision-8443" and .port == 8443 and .tunnel_tag == "reality-tunnel-node.00000000000000a1" and .tunnel_port == 10443 and (.share_link | contains(":8443?"))' "$NODES_DIR/xd-reality-vision-8443.json"
         check "$label peer metadata bytes unchanged" cmp -s "$DEPLOY_DIR/peer-before.json" "$NODES_DIR/xd-reality-xhttp-9443.json"
         _config_merged > "$DEPLOY_DIR/config-after.json"
-        check "$label only A config tag/port changes" jq -e --slurpfile before "$DEPLOY_DIR/config-before.json" 'del(.inbounds[0].tag,.inbounds[0].port) == ($before[0] | del(.inbounds[0].tag,.inbounds[0].port)) and .inbounds[0].tag == "xd-reality-vision-8443" and .inbounds[0].port == 8443' "$DEPLOY_DIR/config-after.json"
+        check "$label only A config tag/port/route changes" jq -e --slurpfile before "$DEPLOY_DIR/config-before.json" 'del(.inbounds[0].tag,.inbounds[0].port,.routing.rules[1].inboundTag) == ($before[0] | del(.inbounds[0].tag,.inbounds[0].port,.routing.rules[1].inboundTag)) and .inbounds[0].tag == "xd-reality-vision-8443" and .inbounds[0].port == 8443' "$DEPLOY_DIR/config-after.json"
+        check "$label A route tag follows renamed inbound" _config_jq -e '([.routing.rules[] | select(.inboundTag == ["xd-reality-vision-8443"])] | length == 1) and ([.routing.rules[] | select(.inboundTag == ["xd-reality-vision-443"])] | length == 0)'
         check "$label no completed journal remains" test ! -e "$NODES_DIR/xd-reality-vision-443.json.porttxn"
         rc=0; _reality_port_txn xd-reality-xhttp-9443 "$NODES_DIR/xd-reality-xhttp-9443.json" 9443 10444 || rc=$?
         check "$label B remains manageable" eq "$rc" 0
@@ -429,6 +431,7 @@ for addr_key in address rewriteAddress; do
     check "single $addr_key transaction succeeds" eq "$rc" 0
     check "single $addr_key tunnel tag unchanged" jq -e '.tunnel_tag == "reality-tunnel-node.00000000000000a1"' "$NODES_DIR/xd-reality-vision-8443.json"
     check "single $addr_key route keeps tunnel tag" _config_jq -e '.routing.rules[0].inboundTag == ["reality-tunnel-node.00000000000000a1"]'
+    check "single $addr_key route follows renamed inbound" _config_jq -e '([.routing.rules[] | select(.inboundTag == ["xd-reality-vision-8443"])] | length == 1) and ([.routing.rules[] | select(.inboundTag == ["xd-reality-vision-443"])] | length == 0)'
     check "single $addr_key address/port untouched" _config_jq -e --arg key "$addr_key" '.inbounds[1] | .tag == "reality-tunnel-node.00000000000000a1" and .port == 10443 and .settings[$key] == "site.example" and .settings.rewritePort == 443'
 done
 
@@ -441,7 +444,7 @@ for committed in false true; do
     _atomic_write_json "$NODES_DIR/xd-reality-vision-8443.json" "$next" || exit 1
     rm "$NODES_DIR/xd-reality-vision-443.json"
     if [ "$committed" = true ]; then
-        _mutate_config '(.inbounds[0].tag)="xd-reality-vision-8443" | .inbounds[0].port=8443' || exit 1
+        _mutate_config '(.inbounds[0].tag)="xd-reality-vision-8443" | .inbounds[0].port=8443 | .routing.rules[1].inboundTag=["xd-reality-vision-8443"]' || exit 1
         expected="$NODES_DIR/xd-reality-vision-8443.json" expected_port=8443
     else
         expected="$NODES_DIR/xd-reality-vision-443.json" expected_port=443
@@ -451,6 +454,11 @@ for committed in false true; do
     check "shared recovery committed=$committed metadata reconciles" jq -e --argjson p "$expected_port" '.port == $p and .tunnel_tag == "reality-tunnel-node.00000000000000a1"' "$expected"
     check "shared recovery committed=$committed journal cleaned" test ! -e "$NODES_DIR/xd-reality-vision-443.json.porttxn"
     check "shared recovery committed=$committed preserves tunnel" _config_jq -e '.inbounds[1].tag == "reality-tunnel-node.00000000000000a1" and .routing.rules[0].inboundTag == ["reality-tunnel-node.00000000000000a1"] and .inbounds[2].port == 9443'
+    if [ "$committed" = true ]; then
+        check "shared recovery committed=$committed syncs route rename" _config_jq -e '.routing.rules[1].inboundTag == ["xd-reality-vision-8443"]'
+    else
+        check "shared recovery committed=$committed rolls route rename back" _config_jq -e '.routing.rules[1].inboundTag == ["xd-reality-vision-443"]'
+    fi
 done
 
 # 缺 congestion 时真实 URI 构造器必须失败且不写半成品链接。

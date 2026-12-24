@@ -5431,7 +5431,15 @@ _reality_port_txn_locked() {
     #    _mutate_config 失败会自行恢复旧 config 并重启回旧端口; 这里同步回滚 metadata。
     local jq_filter
     jq_filter='(.inbounds[] | select(.tag == $t) | .tag) = $new_t
-| (.inbounds[] | select(.tag == $new_t) | .port) = $p'
+| (.inbounds[] | select(.tag == $new_t) | .port) = $p
+| .routing.rules |= map(
+    if type == "object" and (.inboundTag? != null) then
+        .inboundTag |= (if type == "string"
+            then split(",") | map(if . == $t then $new_t else . end) | join(",")
+            elif type == "array"
+            then map(if . == $t then $new_t else . end)
+            else . end)
+    else . end)'
     if ! _mutate_config --arg t "$tag" --arg new_t "$new_tag" --argjson p "$newport" "$jq_filter"; then
         _error "端口配置提交失败, 回滚元数据到旧文件名与旧内容..."
         rrok=0
@@ -5798,6 +5806,29 @@ _port_txn_recover_locked() {
             _warn "端口事务恢复的元数据写回失败, 保留 journal: $j"
             failed=1
             continue
+        fi
+
+        # Reality 改端口会重命名主入站 tag, 路由规则中的 inboundTag 也必须随事务收敛。
+        if [ "$kind" = "reality" ]; then
+            local route_from route_to
+            if [ "$committed" = 1 ]; then
+                route_from="$tag"; route_to="$newtag"
+            else
+                route_from="$newtag"; route_to="$tag"
+            fi
+            if ! _mutate_config --arg from "$route_from" --arg to "$route_to" \
+                '.routing.rules |= map(
+                    if type == "object" and (.inboundTag? != null) then
+                        .inboundTag |= (if type == "string"
+                            then split(",") | map(if . == $from then $to else . end) | join(",")
+                            elif type == "array"
+                            then map(if . == $from then $to else . end)
+                            else . end)
+                    else . end)'; then
+                _warn "Reality 端口事务恢复无法同步 routing inboundTag, 保留 journal: $j"
+                failed=1
+                continue
+            fi
         fi
 
         # (d) hy2hop 回滚分支: DNAT 已被改到新端口, 必须一并 retarget 回旧端口
