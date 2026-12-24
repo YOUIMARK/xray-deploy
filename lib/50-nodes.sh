@@ -5204,15 +5204,13 @@ _delete_node_apply_multi() {
 
     # 同口径: type 守卫防止非对象规则/入站元素让 jq 整体报错。
     # tag 同样需 as 绑定后再 index(index 参数以 $all_tags 为输入求值)
+    # 路由规则可能引用节点自身 tag，也可能引用 Reality tunnel tag。
+    # 节点删除必须清理前者，后者仅在 tunnel 不再被其他节点引用时清理。
+    local route_tags_json; route_tags_json=$(printf '%s\n' "${del_tags[@]}" "${del_ttags[@]}" | jq -R . | jq -s .)
     local jq_multi='.inbounds |= map(select((type != "object") or ((.tag // "") as $tg | ($all_tags | index($tg)) == null)))'
-    if [ ${#del_ttags[@]} -gt 0 ]; then
-        # 与单删同口径(逐元素 index): 只要规则引用了任一待删 tunnel tag 即移除。
-        # 不能 [.inboundTag[]?](scalar 形式产出空流, all 恒真 ⇒ 规则被错误保留);
-        # 但标量是逗号串, index 直接作用会子串误匹配(tun-a 命中 tun-ab), 必须先 split(",") 归一。
-        jq_multi="$jq_multi | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (.inboundTag as \$ib | ([\$tun_tags[] | . as \$t | ((\$ib | if type == \"string\" then split(\",\") else . end) | index(\$t)) == null] | all))))"
-    fi
+    jq_multi="$jq_multi | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (.inboundTag as \$ib | ([\$route_tags[] | . as \$rt | (((\$ib | if type == \"string\" then split(\",\") elif type == \"array\" then . else [] end) | index(\$rt)) == null)] | all))))"
 
-    if _mutate_config --argjson all_tags "$all_json" --argjson tun_tags "$tun_json" "$jq_multi"; then
+    if _mutate_config --argjson all_tags "$all_json" --argjson route_tags "$route_tags_json" "$jq_multi"; then
         _HY2_HOP_TD=()
         for dt in "${del_tags[@]}"; do
             _delete_node_meta_file "$dt" || return 1
@@ -5251,10 +5249,12 @@ _delete_node_apply_single() {
             2) preserve_tunnel=1; _warn "无法确认 Reality tunnel 是否仍被引用, 保留 tunnel 与路由规则: $tunnel_tag" ;;
         esac
     fi
+    local route_tags_json; route_tags_json=$(jq -n --arg t "$tag" --arg tt "$tunnel_tag" --argjson keep_tunnel "$preserve_tunnel" \
+        '[$t] + (if $tt != "" and ($keep_tunnel | not) then [$tt] else [] end)') || return 1
     local jq_filter="$XD_NODE_JQ_DEL_INBOUND"
+    jq_filter="$jq_filter | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (.inboundTag as \$ib | ([\$route_tags[] | . as \$rt | (((\$ib | if type == \"string\" then split(\",\") elif type == \"array\" then . else [] end) | index(\$rt)) == null)] | all))))"
     if [ -n "$tunnel_tag" ] && [ "$preserve_tunnel" -eq 0 ]; then
-        jq_filter="$jq_filter | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (((.inboundTag | if type == \"string\" then split(\",\") else . end) | index(\$tg)) == null)))
-            | .inbounds |= map(select((type != \"object\") or ((.tag // \"\") != \$tg)))"
+        jq_filter="$jq_filter | .inbounds |= map(select((type != \"object\") or ((.tag // \"\") != \$tg)))"
     fi
     # //hop 校验与 teardown 都在锁内完成; 任一失败即取消删除, 节点保持原状。
     local hop_port ranges=""
@@ -5295,7 +5295,7 @@ _delete_node_apply_single() {
         fi
     fi
     # 自签证书询问在锁外(_delete_node)完成, 这里只消费回答
-    if _mutate_config --arg t "$tag" --arg tg "$tunnel_tag" "$jq_filter"; then
+    if _mutate_config --arg t "$tag" --arg tg "$tunnel_tag" --argjson route_tags "$route_tags_json" "$jq_filter"; then
         _HY2_HOP_TD=()
         _delete_node_meta_file "$tag" || return 1
         _success "节点已删除"

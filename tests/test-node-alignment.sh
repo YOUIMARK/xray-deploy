@@ -45,7 +45,7 @@ multi_delete_routing() (
     _core_txn_pending_probe() { return 0; }
     _with_core_lock() { "$@"; }
     _txn_allow_config_write() { _with_core_lock _core_txn_pending_probe; }
-    _config_write_merged '{"version":{"min":"26.4.25","max":""},"inbounds":[{"tag":"tun-a"},{"tag":"tun-b"},{"tag":"node-1"}],"routing":{"rules":[{"inboundTag":["tun-a"],"outboundTag":"direct"},{"inboundTag":["tun-a","other"],"outboundTag":"block"},{"inboundTag":"tun-a","outboundTag":"scalar"},{"inboundTag":"tun-a,tun-b","outboundTag":"scalar-list"},{"inboundTag":"tun-ab","outboundTag":"prefix-keep"},{"inboundTag":["tun-ab"],"outboundTag":"prefix-keep2"},{"inboundTag":["keep"],"outboundTag":"direct"},{"inboundTag":null,"outboundTag":"block"}]}}' || exit 1
+    _config_write_merged '{"version":{"min":"26.4.25","max":""},"inbounds":[{"tag":"tun-a"},{"tag":"tun-b"},{"tag":"node-1"}],"routing":{"rules":[{"inboundTag":["tun-a"],"outboundTag":"direct"},{"inboundTag":["tun-a","other"],"outboundTag":"block"},{"inboundTag":"tun-a","outboundTag":"scalar"},{"inboundTag":"tun-a,tun-b","outboundTag":"scalar-list"},{"inboundTag":"node-1","outboundTag":"node-rule"},{"inboundTag":"tun-ab","outboundTag":"prefix-keep"},{"inboundTag":["tun-ab"],"outboundTag":"prefix-keep2"},{"inboundTag":["keep"],"outboundTag":"direct"},{"inboundTag":null,"outboundTag":"block"}]}}' || exit 1
     printf '{"tag":"node-1","name":"n","protocol":"vless-tcp-reality-vision","tunnel_tag":"tun-a"}' > "$NODES_DIR/node-1.json"
     _hy2_hop_teardown_all() { return 0; }
     _hy2_filter_skipped() { _HY2_DEL_KEEP=("$@"); }
@@ -57,10 +57,36 @@ multi_delete_routing() (
     _config_jq -e '([.routing.rules[] | select(.inboundTag == "tun-ab")] | length == 1)
         and ([.routing.rules[] | select(.inboundTag == ["tun-ab"])] | length == 1)
         and ([.routing.rules[] | select(.inboundTag == ["keep"])] | length == 1)
-        and ([.routing.rules[] | select(.inboundTag == ["tun-a"] or .inboundTag == "tun-a" or .inboundTag == "tun-a,tun-b" or .inboundTag == ["tun-a","other"])] | length == 0)' >/dev/null 2>&1 || exit 1
+        and ([.routing.rules[] | select(.inboundTag == ["tun-a"] or .inboundTag == "tun-a" or .inboundTag == "tun-a,tun-b" or .inboundTag == ["tun-a","other"] or .inboundTag == "node-1")] | length == 0)' >/dev/null 2>&1 || exit 1
     _config_jq -e '([.inbounds[] | .tag] | index("tun-a")) == null' >/dev/null 2>&1 || exit 1
 )
 check 'multi-delete removes tunnel routing rules by element' multi_delete_routing
+
+# 单删普通 Reality 节点也必须移除以节点自身 tag 绑定的路由规则。
+single_delete_node_routing() (
+    local dir="$TMP/singledel"
+    CONFIG_DIR="$dir/confs" NODES_DIR="$dir/nodes" STATE_DIR="$dir/state" BACKUP_DIR="$dir/backup"
+    mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    eval "$actual_config_jq"
+    _with_config_lock() { "$@"; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s\\n' "$STATE_DIR/reset.txn"; }
+    _core_txn_pending_probe() { return 0; }
+    _with_core_lock() { "$@"; }
+    _txn_allow_config_write() { _with_core_lock _core_txn_pending_probe; }
+    _config_write_merged '{"inbounds":[{"tag":"xd-reality-xhttp-443"}],"routing":{"rules":[{"inboundTag":["xd-reality-xhttp-443"],"outboundTag":"USA-Verizon1"},{"inboundTag":["keep"],"outboundTag":"direct"}]}}' || exit 1
+    printf '{"tag":"xd-reality-xhttp-443","name":"Reality-XHTTP-443","protocol":"vless-xhttp-reality"}' > "$NODES_DIR/xd-reality-xhttp-443.json"
+    _hy2_hop_teardown_all() { return 0; }
+    _node_protocol_safe() { printf 'vless-xhttp-reality'; }
+    _hy2_purge_self_certs() { :; }
+    local id; id=$(_node_identity xd-reality-xhttp-443) || exit 1
+    _delete_node_apply_single xd-reality-xhttp-443 "$id" >/dev/null 2>&1 || exit 1
+    _config_jq -e '([.routing.rules[] | select(.inboundTag == ["xd-reality-xhttp-443"])] | length == 0)
+        and ([.routing.rules[] | select(.inboundTag == ["keep"])] | length == 1)
+        and ([.inbounds[] | select(.tag == "xd-reality-xhttp-443")] | length == 0)' >/dev/null 2>&1
+)
+check 'single-delete removes node routing rules' single_delete_node_routing
 
 # 新节点 UDP 端口落进其它节点已启用的跳跃区间会被 PREROUTING DNAT 静默劫持, 必须重问;
 # 改端口时节点自身的跳跃区间不算冲突。
