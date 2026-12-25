@@ -228,7 +228,7 @@ _main_menu() {
         echo
         echo -e "  ${CYAN}【核心管理】${NC}"
         _menu_row 18 "Xray 核心管理" 19 "卸载"
-        _menu_row 20 "用户管理（可选）"
+        _menu_row 20 "用户管理"
         echo
         echo -e "  ${GREEN}[0]${NC} 退出"
         echo
