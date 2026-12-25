@@ -73,13 +73,15 @@ dl() {
     # curl 优先
     if command -v curl >/dev/null 2>&1; then
         if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 \
-            --retry 2 --max-time 30 "$url" -o "$dest" 2>/dev/null; then
+            --retry 2 --max-time 30 "$url" -o "$dest"; then
             [ -s "$dest" ] && return 0
         fi
     # 无 curl 时用 wget(只用 busybox/GNU 都支持的 -q -T -O; --tries/--timeout 等 GNU 长选项在老版本 busybox 上不保证)
     elif command -v wget >/dev/null 2>&1; then
-        if wget -q -T 30 -O "$dest" "$url" 2>/dev/null; then
+        if wget -q -T 30 -O "$dest" "$url"; then
             [ -s "$dest" ] && return 0
+        else
+            echo "[警告] wget 下载失败，退出码 $?" >&2
         fi
     fi
     rm -f "$dest" 2>/dev/null
@@ -468,67 +470,65 @@ _install_cleanup_stale() {
     fi
 }
 
-# download_all：下载完整 staging 后才发布。
-download_all() {
-    local ok=0 fail=0
-    # mktemp 失败立即中止；空 stage 会把目标拼接到文件系统根。
-    local stage
-    stage=$(mktemp -d) || { echo "[错误] 无法创建临时目录(/tmp 写满或只读?), 安装中止"; return 1; }
-    local stage_lib="$stage/lib" stage_tpl="$stage/templates" stage_support="$stage/support"
-    mkdir -p "$stage_lib" "$stage_tpl" "$stage_support"
+# 只按本地安装清单写入普通文件，不使用压缩包中的路径、权限或链接。
+_download_archive() {
+    local stage="$1" paths
+    paths=$(_install_relpaths) || return 1
+    echo "[信息] 正在下载 GitHub codeload 压缩包..."
+    dl "https://codeload.github.com/YOUIMARK/xray-deploy/zip/refs/heads/main" "$stage/main.zip" || return 1
+    python3 -I - "$stage" "$paths" <<'PY'
+import shutil
+import sys
+import zipfile
+from pathlib import Path
 
-    echo "[信息] 下载主脚本..."
-    if dl "${REMOTE_BASE}/xray-deploy.sh" "$stage/xray-deploy.sh"; then
-        echo "[成功] 主脚本 ✓"
-        ok=$((ok+1))
-    else
-        echo "[错误] 主脚本下载失败"; fail=$((fail+1))
-    fi
+stage = Path(sys.argv[1])
+try:
+    with zipfile.ZipFile(stage / "main.zip") as archive:
+        for rel in sys.argv[2].splitlines():
+            dest = stage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open("xray-deploy-main/" + rel) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+except Exception as exc:
+    sys.exit("[警告] 压缩包读取失败: " + str(exc))
+PY
+}
 
-    if dl "${REMOTE_BASE}/VERSION" "$stage/VERSION"; then
-        ok=$((ok+1))
-    else
-        echo "[警告] VERSION 下载失败"; fail=$((fail+1))
-    fi
-
-    echo "[信息] 下载 lib 模块..."
-    for f in $LIB_MODULES; do
-        if dl "${REMOTE_BASE}/lib/${f}.sh" "$stage_lib/${f}.sh"; then
+_download_raw() {
+    local stage="$1" rel ok=0 fail=0
+    echo "[信息] 正在从 Raw 逐文件下载..."
+    while IFS= read -r rel; do
+        if dl "$REMOTE_BASE/$rel" "$stage/$rel"; then
             ok=$((ok+1))
         else
-            echo "[错误] lib/${f}.sh 下载失败"
+            echo "[错误] $rel 下载失败"
             fail=$((fail+1))
         fi
-    done
-
-    echo "[信息] 下载模板..."
-    for t in $TPL_NAMES; do
-        if dl "${REMOTE_BASE}/templates/${t}.server.jsonc" "$stage_tpl/${t}.server.jsonc"; then
-            ok=$((ok+1))
-        else
-            echo "[错误] templates/${t}.server.jsonc 下载失败"
-            fail=$((fail+1))
-        fi
-    done
-
-    if dl "${REMOTE_BASE}/support/outbound_link.py" "$stage_support/outbound_link.py"; then
-        ok=$((ok+1))
-    else
-        echo "[错误] support/outbound_link.py 下载失败"
-        fail=$((fail+1))
-    fi
-
+    done < <(_install_relpaths)
     echo "[信息] 下载完成: 成功 ${ok}, 失败 ${fail}"
-    if [ "$fail" -gt 0 ]; then
-        rm -rf "$stage"
-        echo "[错误] 部分文件下载失败, 已取消更新(现有文件未变动)"
-        return 1
+    [ "$fail" -eq 0 ]
+}
+
+# 两种来源独立暂存，只有完整且通过校验的目录才能进入发布事务。
+download_all() {
+    local stage
+    stage=$(mktemp -d) || { echo "[错误] 无法创建临时目录"; return 1; }
+    if [ "$REMOTE_BASE" = "$REMOTE_BASE_DEFAULT" ] && _download_archive "$stage" && _validate_stage "$stage"; then
+        echo "[成功] codeload 压缩包校验通过"
+    else
+        if [ "$REMOTE_BASE" = "$REMOTE_BASE_DEFAULT" ]; then
+            echo "[警告] codeload 下载或校验失败，回退到 Raw 逐文件下载"
+            rm -rf "$stage"
+            stage=$(mktemp -d) || { echo "[错误] 无法创建临时目录"; return 1; }
+        fi
+        if ! _download_raw "$stage" || ! _validate_stage "$stage"; then
+            rm -rf "$stage"
+            echo "[错误] 下载或校验失败, 已取消更新(现有文件未变动)"
+            return 1
+        fi
     fi
-    if ! _validate_stage "$stage"; then
-        rm -rf "$stage"
-        echo "[错误] 暂存文件校验失败, 已取消更新(现有文件未变动)"
-        return 1
-    fi
+    local stage_lib="$stage/lib" stage_tpl="$stage/templates" stage_support="$stage/support"
 
     # 全量取件后执行整版本事务，见 _install_backup。
     mkdir -p "$DEPLOY_DIR" "$INSTALL_LIB_DIR" "$INSTALL_TPL_DIR" "$INSTALL_SUPPORT_DIR"

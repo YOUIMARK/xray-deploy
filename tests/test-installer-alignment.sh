@@ -121,6 +121,69 @@ make_stage() {
     printf 'print("ok")\n' > "$dir/support/outbound_link.py"
 }
 
+# 只替换网络传输，实际执行解包、校验、发布及回滚。
+remote_install_case() (
+    local scenario="$1" work="$TMP/$1"
+    eval "$(sed -n '/^_install_file() {/,/^_install_xd_link() {/ { /^_install_xd_link() {/!p; }' "$ROOT/install.sh")"
+    REMOTE_BASE_DEFAULT=https://raw.example.test/main
+    REMOTE_BASE="$REMOTE_BASE_DEFAULT"
+    [ "$scenario" != mirror ] || REMOTE_BASE=https://mirror.example.test/main
+    DEPLOY_DIR="$work/deploy"
+    INSTALL_LIB_DIR="$DEPLOY_DIR/lib"
+    INSTALL_TPL_DIR="$DEPLOY_DIR/templates"
+    INSTALL_SUPPORT_DIR="$DEPLOY_DIR/support"
+    ROLLBACK_DIR="$DEPLOY_DIR/.install-rollback.$$"
+    mkdir -p "$DEPLOY_DIR" || return 1
+    echo old > "$DEPLOY_DIR/VERSION"
+    make_stage "$work/raw" || return 1
+    make_stage "$work/xray-deploy-main" || return 1
+    echo 1.2.3 > "$work/xray-deploy-main/VERSION"
+    case "$scenario" in
+        invalid) echo 'if then' > "$work/xray-deploy-main/lib/10-system.sh" ;;
+        missing) rm "$work/xray-deploy-main/support/outbound_link.py" ;;
+        rollback) _verify_installed() { return 1; } ;;
+    esac
+    python3 -m zipfile -c "$work/main.zip" "$work/xray-deploy-main" || return 1
+    dl() {
+        echo "$1" >> "$work/requests"
+        mkdir -p "$(dirname "$2")" || return 1
+        case "$1" in
+            https://codeload.github.com/YOUIMARK/xray-deploy/zip/refs/heads/main)
+                case "$scenario" in
+                    offline|both_fail) return 1 ;;
+                    corrupt) echo broken > "$2" ;;
+                    *) cp "$work/main.zip" "$2" ;;
+                esac ;;
+            "$REMOTE_BASE"/*)
+                [ "$scenario" != both_fail ] || return 1
+                cp "$work/raw/${1#"$REMOTE_BASE"/}" "$2" ;;
+            *) return 1 ;;
+        esac
+    }
+    local rc=0
+    download_all > "$work/log" 2>&1 || rc=$?
+    local count
+    count=$(wc -l < "$work/requests")
+    case "$scenario" in
+        archive) [ "$count" -eq 1 ] && [ "$rc" -eq 0 ] && grep -Fxq 1.2.3 "$DEPLOY_DIR/VERSION" ;;
+        rollback|both_fail)
+            [ "$rc" -ne 0 ] && grep -Fxq old "$DEPLOY_DIR/VERSION" &&
+                [ ! -e "$DEPLOY_DIR/xray-deploy.sh" ] && [ ! -e "$ROLLBACK_DIR" ] || return 1
+            if [ "$scenario" = rollback ]; then
+                [ "$count" -eq 1 ] && grep -q '正在回滚' "$work/log"
+            else
+                [ "$count" -eq 7 ] && grep -q '失败 6' "$work/log"
+            fi ;;
+        *)
+            if [ "$scenario" = mirror ]; then
+                [ "$count" -eq 6 ] || return 1
+            else
+                [ "$count" -eq 7 ] || return 1
+            fi
+            [ "$rc" -eq 0 ] && cmp -s "$work/raw/VERSION" "$DEPLOY_DIR/VERSION" ;;
+    esac
+)
+
 stage_accepts_valid_source() (
     make_stage "$TMP/stage-ok" || return 1
     _validate_stage "$TMP/stage-ok" >/dev/null 2>&1
@@ -210,6 +273,9 @@ check 'dl does not fall back to wget when curl fails' dl_does_not_fallback_when_
 check '_http_download rejects non-HTTPS URL before downloader' http_download_rejects_http
 check '_http_download applies curl HTTPS protocol constraints' http_download_applies_https_flags
 check '_http_download does not fall back to wget when curl fails' http_download_does_not_fallback_when_curl_fails
+for scenario in archive offline corrupt invalid missing mirror both_fail rollback; do
+    check "远程安装 $scenario" remote_install_case "$scenario"
+done
 check 'staging accepts complete source' stage_accepts_valid_source
 check 'staging rejects non-semver VERSION' stage_rejects_bad_version
 check 'staging rejects missing VERSION' stage_rejects_missing_version
