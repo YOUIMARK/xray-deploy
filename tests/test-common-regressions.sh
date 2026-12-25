@@ -260,7 +260,8 @@ route_inbound_ownership() (
         outbounds:[{tag:"proxy",protocol:"vless"}],
         routing:{rules:[
             {inboundTag:["node-a"],outboundTag:"direct"},
-            {inboundTag:["node-a"],outboundTag:"block",ruleTag:$u}
+            {inboundTag:["node-a"],outboundTag:"block",ruleTag:$u},
+            {inboundTag:["node-a"],outboundTag:"block",ruleTag:($u+"-1")}
         ]}}')" || return 1
     local out="$TMP/route-ownership-args"
     _mutate_config() { printf '%s\n' "$*" > "$out"; return 0; }
@@ -271,11 +272,17 @@ route_inbound_ownership() (
     # 带用户标记的 inboundTag 规则可删除。
     _route_delete_rule_flow >/dev/null 2>&1 <<< $'2\ny\n' || return 1
     grep -q '"ruleTag":"xd-user-rule"' "$out" || return 1
-    # 添加向导给 inboundTag 规则打上同一个用户标记; node-a 有兜底 block, 改用 node-b。
+    _route_delete_rule_flow >/dev/null 2>&1 <<< $'3\ny\n' || return 1
+    grep -q '"ruleTag":"xd-user-rule-1"' "$out" || return 1
+    [ "$(_route_rules_stats)" = "3 0 1 0" ] || return 1
+    _config_jq -r --arg ut "$ROUTE_USER_RULE_RE" "$ROUTE_RULE_LIST_JQ" > "$out" || return 1
+    [ "$(grep -c 用户规则 "$out")" = 2 ] || return 1
+    if _config_jq --argjson rule '{"ruleTag":"xd-user-rule-1"}' --arg pos end "$ROUTE_ADD_RULE_JQ" >/dev/null 2>&1; then return 1; fi
+    # 添加向导跳过已占用的编号; node-a 有兜底 block, 改用 node-b。
     rm -f "$out"
     _route_add_rule_flow >/dev/null 2>&1 <<< $'3\n2\n1\n1\ny\n' || return 1
     grep -q '"inboundTag":\["node-b"\]' "$out" &&
-        grep -q '"ruleTag":"xd-user-rule"' "$out"
+        grep -q '"ruleTag":"xd-user-rule-2"' "$out"
 )
 setup_case route-ownership
 check 'user inbound rules are tagged and deletable, node rules stay protected' route_inbound_ownership
@@ -301,7 +308,7 @@ route_inbound_shadow() (
     [ ! -e "$captured" ] || return 1
     _route_add_rule_flow >/dev/null 2>&1 <<< $'3\n2\n1\n1\ny\n' || return 1
     grep -q '"inboundTag":\["b-reality"\]' "$captured" &&
-        grep -q '"ruleTag":"xd-user-rule"' "$captured"
+        grep -q '"ruleTag":"xd-user-rule-1"' "$captured"
 )
 setup_case route-shadow
 check 'shadowed node inbound rejects inbound rules, open inbound still works' route_inbound_shadow
@@ -466,6 +473,7 @@ route_restore_defaults() (
         routing:{domainStrategy:"AsIs",rules:[
             {inboundTag:["node-a"],outboundTag:"direct"},
             {inboundTag:["node-a"],outboundTag:"block",ruleTag:$u},
+            {inboundTag:["node-a"],outboundTag:"block",ruleTag:($u+"-1")},
             {domain:["custom.example"],outboundTag:"direct"}
         ]}}')" || return 1
     _with_config_lock() { "$@"; }
@@ -498,7 +506,7 @@ route_scalar_fields() (
             {protocol:"tls",outboundTag:"direct"}
         ]}}')" || return 1
     local view="$TMP/route-scalar-view" captured="$TMP/route-scalar-delete"
-    _config_jq -r --arg ut "$ROUTE_USER_RULE_TAG" "$ROUTE_RULE_LIST_JQ" > "$view" || return 1
+    _config_jq -r --arg ut "$ROUTE_USER_RULE_RE" "$ROUTE_RULE_LIST_JQ" > "$view" || return 1
     grep -q 'network=tcp' "$view" &&
         grep -q 'port=443' "$view" &&
         grep -q 'sourcePort=1000-2000' "$view" &&

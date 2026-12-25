@@ -8,9 +8,10 @@
 
 GEO_CRON_EXPR="30 4 * * *"
 
-# 用户经 [2] 添加的 inboundTag 规则带此 ruleTag; 节点/Reality 生成的规则不带,
+# 旧版使用裸标签, 新增规则分配唯一数字后缀。仅精确识别这两种格式,
 # 删除菜单据此只放行用户规则, 继续保护节点防偷跑规则。
 ROUTE_USER_RULE_TAG="xd-user-rule"
+ROUTE_USER_RULE_RE="^${ROUTE_USER_RULE_TAG}(-[1-9][0-9]*)?$"
 
 # 数据源只记预设名, 链接由常量给: 上游改名只改常量, 老机器不留死链。
 _geo_source_name() {
@@ -332,13 +333,13 @@ _route_rules_stats() {
         return 1
     fi
     local out
-    out=$(_config_jq -r "
+    out=$(_config_jq -r --arg ut "$ROUTE_USER_RULE_RE" "
         [.routing.rules[]?] as \$r
         | [
             (\$r | length),
             ([\$r[] | select(${GEO_RULE_REF_JQ})] | length),
-            ([\$r[] | select(.inboundTag? != null and (.ruleTag? // \"\") != \"${ROUTE_USER_RULE_TAG}\")] | length),
-            ([\$r[] | select(.inboundTag? != null and (.ruleTag? // \"\") != \"${ROUTE_USER_RULE_TAG}\" and (${GEO_RULE_REF_JQ}))] | length)
+            ([\$r[] | select(.inboundTag? != null and ((.ruleTag? // \"\") | tostring | test(\$ut) | not))] | length),
+            ([\$r[] | select(.inboundTag? != null and ((.ruleTag? // \"\") | tostring | test(\$ut) | not) and (${GEO_RULE_REF_JQ}))] | length)
           ] | @tsv" 2>/dev/null) || { printf '0 0 0 0'; return 1; }
     [ -n "$out" ] || { printf '0 0 0 0'; return 1; }
     # 转空格供菜单 read 拆分, 与上面的单行输出契约一致。
@@ -522,10 +523,10 @@ _route_slim_geo_rules() {
 # 恢复 IPIfNonMatch 让 geoip:cn 对域名目标生效; inboundTag? 容忍非对象元素。
 _route_restore_default_rules() {
     _route_preflight || return 1
-    _mutate_config --arg ut "$ROUTE_USER_RULE_TAG" --argjson defs "$XRAY_DEFAULT_ROUTING_RULES_JSON" \
+    _mutate_config --arg ut "$ROUTE_USER_RULE_RE" --argjson defs "$XRAY_DEFAULT_ROUTING_RULES_JSON" \
         --argjson low "$XRAY_LOWMEM_BUFFER_KB" --argjson defkb "$(_route_buffer_default_kb)" \
         '.routing.domainStrategy = "IPIfNonMatch"
-         | .routing.rules = ([.routing.rules[]? | select(.inboundTag? != null and (.ruleTag? // "") != $ut)] + $defs)
+         | .routing.rules = ([.routing.rules[]? | select(.inboundTag? != null and ((.ruleTag? // "") | tostring | test($ut) | not))] + $defs)
          | (if ((.policy.levels["0"].bufferSize? // $defkb) == $low) then
               del(.policy.levels["0"].bufferSize)
               | (if ((.policy.levels["0"]? // {}) | length) == 0 then del(.policy.levels["0"]) else . end)
@@ -564,13 +565,15 @@ def xd_rule($r):
 | "  规则总数: \($rs | length)    排序: \(.routing.domainStrategy // "AsIs")",
   (if ($rs | length) == 0 then "  (当前没有路由规则)"
    else ($rs | to_entries[] | .key as $i | .value as $r
-     | "  [\($i + 1)]\(if $r.inboundTag? != null then (if ($r.ruleTag? // "") == $ut then " 用户规则" else " 节点规则" end) else "" end) → \($r.outboundTag? // $r.balancerTag? // "?")   \(xd_rule($r))\(if $r.ruleTag? then "   [ruleTag=\($r.ruleTag)]" else "" end)")
+     | "  [\($i + 1)]\(if $r.inboundTag? != null then (if (($r.ruleTag? // "") | tostring | test($ut)) then " 用户规则" else " 节点规则" end) else "" end) → \($r.outboundTag? // $r.balancerTag? // "?")   \(xd_rule($r))\(if $r.ruleTag? then "   [ruleTag=\($r.ruleTag)]" else "" end)")
    end)
 '
 
 # 末尾追加, 或插到第一条通用规则之前; 节点规则(inboundTag != null)始终留在最前。
 ROUTE_ADD_RULE_JQ='
 ((.routing.rules // []) | if type == "array" then . else [] end) as $r
+| if $rule.ruleTag? != null and any($r[]; .ruleTag? == $rule.ruleTag)
+  then error("规则标签已被占用, 请重新添加") else . end
 | (if $pos == "head"
    then ([range(0; ($r | length)) as $i | select($r[$i].inboundTag? == null) | $i] | first // ($r | length)) as $idx
         | $r[0:$idx] + [$rule] + $r[$idx:]
@@ -802,7 +805,7 @@ _route_view_rules() {
     echo -e "  ${CYAN}【路由规则】${NC}"
     echo -e "  文件: ${CONFIG_DIR}/05_routing.json"
     echo
-    if ! _config_jq -r --arg ut "$ROUTE_USER_RULE_TAG" "$ROUTE_RULE_LIST_JQ"; then
+    if ! _config_jq -r --arg ut "$ROUTE_USER_RULE_RE" "$ROUTE_RULE_LIST_JQ"; then
         _error "读取路由规则失败"
         return 1
     fi
@@ -854,7 +857,16 @@ _route_add_rule_flow() {
         2) pos="head" ;;
         *) pos="end" ;;
     esac
-    rule=$(jq -cn --argjson v "$value_json" --arg f "$field" --arg o "$outbound" --arg t "$ROUTE_USER_RULE_TAG" \
+    # 预览与提交使用同一标签。锁内再查重, 避免并发添加覆盖预览。
+    local rule_tag=""
+    if [ "$field" = inboundTag ]; then
+        rule_tag=$(_config_jq -er --arg prefix "$ROUTE_USER_RULE_TAG-" '
+            [.routing.rules[]?.ruleTag? | strings] as $used
+            | first(range(1; ($used | length) + 2) | ($prefix + tostring) as $t
+                    | select(($used | index($t)) == null) | $t)') \
+            || { _error "分配路由规则标签失败"; return 1; }
+    fi
+    rule=$(jq -cn --argjson v "$value_json" --arg f "$field" --arg o "$outbound" --arg t "$rule_tag" \
         '{($f): $v, outboundTag: $o} + (if $f == "inboundTag" then {ruleTag: $t} else {} end)') \
         || { _error "生成规则失败"; return 1; }
     echo
@@ -887,7 +899,7 @@ _route_delete_rule_flow() {
         return 0
     fi
     echo
-    if ! _config_jq -r --arg ut "$ROUTE_USER_RULE_TAG" "$ROUTE_RULE_LIST_JQ"; then
+    if ! _config_jq -r --arg ut "$ROUTE_USER_RULE_RE" "$ROUTE_RULE_LIST_JQ"; then
         _error "读取路由规则失败"
         return 1
     fi
@@ -897,7 +909,7 @@ _route_delete_rule_flow() {
     idx=$(_xd_index_from_choice "$sel" "$count") || { _warn "无效编号"; return 1; }
     rule_tag=$(_config_jq -r --argjson i "$idx" '.routing.rules[$i].ruleTag? // empty') || rule_tag=""
     if _config_jq -e --argjson i "$idx" '(.routing.rules[$i].inboundTag? // null) != null' >/dev/null 2>&1 \
-       && [ "$rule_tag" != "$ROUTE_USER_RULE_TAG" ]; then
+       && ! [[ "$rule_tag" =~ $ROUTE_USER_RULE_RE ]]; then
         _error "第 $((idx + 1)) 条是节点定向规则(inboundTag), 由节点/Reality 管理维护"
         _tip "请通过主菜单 [修改节点] 的 Reality 域名项调整, 避免破坏 tunnel 防偷跑规则"
         return 1
