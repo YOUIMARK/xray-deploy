@@ -71,7 +71,7 @@ for port in 0 65536 90-80 01 1-2-3; do
 done
 reject _firewall_add block <<< $'\n\n'
 reject _firewall_add block <<< $'\n80\nsctp'
-config=$(jq -c '.outbounds[1].settings.finalRules = [{action:"block"}]' <<< "$base")
+config=$(jq -c '.outbounds[1].settings.finalRules = [{action:"block",ip:["203.0.113.8"]}]' <<< "$base")
 reject _firewall_edit "$(snapshot)" 2 <<< $'\n443\ntcp\ny'
 menu $'1\n7\ny\n0'
 verify ". == $base"
@@ -84,4 +84,21 @@ reject _firewall_edit "$(snapshot)" 4 <<< $'1\ny'
 reject _firewall_edit "$(snapshot)" 5 <<< $'2\n1\ny'
 menu $'1\n4\n2\ny\n0'
 verify '.outbounds[1].settings.firewall == [{action:"block"}]'
+config=$(jq -c --arg tag "$XRAY_BLOCK_TAG" '.outbounds[1].tag = $tag | .outbounds[1].settings.firewall = [{action:"block",ip:["203.0.113.8"]}]' <<< "$base")
+before_guard=$config
+guard_writes=$writes
+reject _firewall_edit "$(snapshot)" 2 <<< $'\n443\ntcp\ny'
+reject _firewall_edit "$(snapshot)" 7 <<< y
+[[ $config == "$before_guard" && $writes == "$guard_writes" ]]
+config=$(jq -c '.outbounds[1].settings.finalRules = [{action:"block"}]' <<< "$base")
+before_guard=$config
+reject _firewall_edit "$(snapshot)" 7 <<< y
+[[ $config == "$before_guard" ]]
+config=$(jq -c '.outbounds[1].settings.firewall = [] | .outbounds[1].settings.finalRules = [{action:"block"}]' <<< "$base")
+_firewall_edit "$(snapshot)" 7 <<< y >/dev/null
+verify '.outbounds[1].settings == {domainStrategy:"AsIs"}'
+config=$(jq -c '.outbounds[1].settings.firewall = [{action:"block",ip:["203.0.113.8"]},{action:"block"}]' <<< "$base")
+menu $'1\n4\n1\ny\n0'
+verify '.outbounds[1].settings.firewall == [{action:"block"}]'
+
 echo 'PASS - Freedom Firewall 菜单、能力检查、默认策略、并发保护及规则变更'

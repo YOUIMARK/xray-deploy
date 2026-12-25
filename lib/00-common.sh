@@ -158,6 +158,15 @@ readonly XRAY_PRIVATE_BLOCK_RULE_JSON='{
   "outboundTag": "block"
 }'
 
+# 阻断出站的唯一真相。Xray 26.12.22 起 blackhole 在构建时转成 freedom 的一条防火墙规则:
+# action=block、delay 为空 Range(0 秒)、logLevel=Unknown。省略 delay 会保持连接 30–90 秒,
+# 省略 logLevel 会按 info 记录。无 network/port/ip 时走快速路径, 不解析域名也不加载 dat。
+# 旧核心会忽略未知 firewall 字段, 这时 freedom 等于直连, 所以探测失败必须继续写 blackhole。
+# shellcheck disable=SC2034
+readonly XRAY_BLOCK_TAG="block"
+# shellcheck disable=SC2034
+readonly XRAY_BLOCK_FIREWALL_RULE_JSON='{"action":"block","delay":0,"logLevel":"none"}'
+
 # 小内存模式: Xray 每连接内部缓冲默认值随架构不同(32 位 ARM/MIPS 0KB,
 # ARM64/MIPS64 4KB, 其它 512KB), 高并发时是主要的匿名内存来源。
 # 只把高于 256KB 或负值(无限制)的当前值降下来; 0 与更小正值保持不动,

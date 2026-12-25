@@ -315,7 +315,8 @@ _geo_next_run_hint() {
 _route_preflight() {
     _config_edit_preflight "修改路由规则" || return 1
     if [ -z "${XRAY_DEFAULT_ROUTING_RULES_JSON:-}" ] || [ -z "${XRAY_PRIVATE_BLOCK_RULE_JSON:-}" ] \
-       || [ -z "${XRAY_PRIVATE_BLOCK_RULE_TAG:-}" ]; then
+       || [ -z "${XRAY_PRIVATE_BLOCK_RULE_TAG:-}" ] || [ -z "${XRAY_BLOCK_TAG:-}" ] \
+       || [ -z "${XRAY_BLOCK_FIREWALL_RULE_JSON:-}" ]; then
         _error "缺少默认规则常量, 无法修改路由规则"
         _tip "请在主菜单执行 [脚本更新] 完整更新一次后重试"
         return 1
@@ -384,6 +385,29 @@ _route_dns_geo_count() {
     return 0
 }
 
+# 出站 firewall/finalRules 里引用 Geo 的规则条数。混合列表算一条。
+# 读失败输出 0 且返回 1, 精简流程不能把失败当成"没有 Geo"。
+_route_firewall_geo_count() {
+    if ! _config_present || ! command -v jq >/dev/null 2>&1; then
+        printf '0'
+        return 1
+    fi
+    local n
+    n=$(_config_jq -r '
+        [ .outbounds[]? | (.settings.firewall[]?, .settings.finalRules[]?)
+          | select(type == "object")
+          | select(any(.ip?;
+              (if type == "string" then split(",")[]
+               elif type == "array" then .[]
+               else empty end)
+              | select(type == "string") | ltrimstr("!")
+              | startswith("geosite:") or startswith("geoip:") or startswith("ext:"))) ]
+        | length' 2>/dev/null) || { printf '0'; return 1; }
+    [[ "$n" =~ ^[0-9]+$ ]] || { printf '0'; return 1; }
+    printf '%s' "$n"
+    return 0
+}
+
 # Xray 各架构的默认缓冲(KB): 32 位 ARM/MIPS 为 0, ARM64/MIPS64 为 4, 其它为 512。
 # 与 features/policy/policy.go 的 readDefaultBufferSize 对齐; 只用于判断是否还需要下调。
 _route_buffer_default_kb() {
@@ -416,21 +440,80 @@ _route_buffer_label() {
 }
 
 # 删除所有 Geo 规则(含 Geo 节点规则), 保留非 Geo 规则并注入字面量 CIDR 私网 block。
+# 同一事务删除 firewall 与 finalRules 中任一 Geo 规则; 混合 IP 列表整条删除, 不拆开。
+# firewall 被清空时保留空数组, 避免原先被它挡住的 finalRules 重新生效。
+# tag=block 的 freedom/direct 若因此失去无条件阻断, 按当前核心能力补回, 避免变成直连。
+# 路由统计仍只数 routing.rules; 防火墙 Geo 由本函数和 _geo_ref_count 处理。
 # 同一事务把每连接内部缓冲降到小内存值; 已是 0 或更小正值时保持不动, 负值会一并收紧。
 # 私网规则插在首条满足 inboundTag? == null 的规则前, 避免抢先拦截 tunnel Reality 握手。
 # 按 ruleTag 去旧再重插以保持幂等; 重建 .routing.rules 避免 routing:null 的 map 报错。
 # ruleTag? // null 保留非对象元素; inboundTag? 不补 null, 避免标量被误当插入点。
+XD_SLIM_FILTER='
+def xd_items:
+  if type == "string" then split(",")[]
+  elif type == "array" then .[]
+  else empty end;
+def xd_geo_text:
+  select(type == "string") | ltrimstr("!")
+  | (startswith("geosite:") or startswith("geoip:") or startswith("ext:"));
+def xd_rule_geo:
+  any(.ip?; xd_items | xd_geo_text);
+def xd_bare:
+  type == "object"
+  and ((.action // "") | ascii_downcase) == "block"
+  and ((.network // null) == null or .network == "" or .network == [])
+  and ((.port // null) == null or .port == "" or .port == [])
+  and ((.ip // null) == null or .ip == "" or .ip == []);
+def xd_strip_fw:
+  if .settings == null then .
+  else
+    (if .settings.firewall == null then null
+     else [.settings.firewall[]? | select(xd_rule_geo | not)] end) as $fw
+    | (if .settings.finalRules == null then null
+       else [.settings.finalRules[]? | select(xd_rule_geo | not)] end) as $fin
+    | if $fw == null then .
+      else .settings.firewall = $fw end
+    | if $fin == null then .
+      elif ($fin | length) == 0 then del(.settings.finalRules)
+      else .settings.finalRules = $fin end
+    | if .settings == {} then del(.settings) else . end
+  end;
+def xd_effective:
+  if .settings.firewall != null then .settings.firewall
+  elif .settings.finalRules != null then .settings.finalRules
+  else [] end;
+def xd_repair:
+  if $mode == "none" or .tag != $btag then .
+  elif ((.protocol // "") | ascii_downcase) != "freedom"
+       and ((.protocol // "") | ascii_downcase) != "direct" then .
+  elif any(xd_effective[]?; xd_bare) then .
+  else
+    (if $mode == "canon" then $canon else {action:"block"} end) as $add
+    | .settings.firewall = [$add] + (.settings.firewall // [])
+    | del(.settings.finalRules)
+  end;
+((.policy.levels["0"].bufferSize? // $defkb) as $cur
+  | if $cur < 0 or $cur > $buf then .policy.levels["0"].bufferSize = $buf else . end)
+| .routing.rules = ([.routing.rules[]?
+    | select(__GEO_RULE_REF__ | not)
+    | select((.ruleTag? // null) != $ptag)] as $k
+  | ([$k | to_entries[] | select(.value.inboundTag? == null) | .key] | first // ($k | length)) as $i
+  | $k[0:$i] + [$priv] + $k[$i:])
+| if .outbounds == null then .
+  else .outbounds = [.outbounds[]? | xd_strip_fw | xd_repair] end
+'
 _route_slim_geo_rules() {
     _route_preflight || return 1
+    local mode="none" filter
+    if declare -F _xray_block_repair_mode >/dev/null 2>&1; then
+        mode=$(_xray_block_repair_mode)
+    fi
+    filter=${XD_SLIM_FILTER//__GEO_RULE_REF__/$GEO_RULE_REF_JQ}
     _mutate_config --argjson priv "$XRAY_PRIVATE_BLOCK_RULE_JSON" \
         --argjson buf "$XRAY_LOWMEM_BUFFER_KB" --argjson defkb "$(_route_buffer_default_kb)" \
-        "((.policy.levels[\"0\"].bufferSize? // \$defkb) as \$cur
-          | if \$cur < 0 or \$cur > \$buf then .policy.levels[\"0\"].bufferSize = \$buf else . end)
-         | .routing.rules = ([.routing.rules[]?
-            | select(${GEO_RULE_REF_JQ} | not)
-            | select((.ruleTag? // null) != \"${XRAY_PRIVATE_BLOCK_RULE_TAG}\")] as \$k
-          | ([\$k | to_entries[] | select(.value.inboundTag? == null) | .key] | first // (\$k | length)) as \$i
-          | \$k[0:\$i] + [\$priv] + \$k[\$i:])" || return 1
+        --arg mode "$mode" --arg btag "$XRAY_BLOCK_TAG" --arg ptag "$XRAY_PRIVATE_BLOCK_RULE_TAG" \
+        --argjson canon "$XRAY_BLOCK_FIREWALL_RULE_JSON" \
+        "$filter" || return 1
     return 0
 }
 
@@ -868,7 +951,7 @@ _route_restore_default_flow() {
 _route_slim_flow() {
     _route_preflight || return 1
     local total=0 geo=0 node=0 mixed=0 stats_ok=1 private_ok=0 stats="" ans="" dnsgeo=""
-    local buf=0 needs_buf=0
+    local buf=0 needs_buf=0 fwgeo=0 left=""
     stats=$(_route_rules_stats) || stats_ok=0
     # 失败时不 read 空结果, 避免把已初始化数字覆盖为空并触发算术诊断。
     [ "$stats_ok" -eq 1 ] && read -r total geo node mixed <<< "$stats"
@@ -883,8 +966,12 @@ _route_slim_flow() {
         _warn "无法读取当前路由规则, 无法判断精简范围, 已取消"
         return 1
     fi
-    if [ "$geo" -eq 0 ] && [ "$private_ok" -eq 1 ] && [ "$needs_buf" -eq 0 ]; then
-        _info "已是精简状态(无 geo 引用 + 精简私网规则已注入 + 连接缓冲已优化), 无需重复操作"
+    fwgeo=$(_route_firewall_geo_count) || {
+        _warn "无法读取出站防火墙规则, 无法判断精简范围, 已取消"
+        return 1
+    }
+    if [ "$geo" -eq 0 ] && [ "$fwgeo" -eq 0 ] && [ "$private_ok" -eq 1 ] && [ "$needs_buf" -eq 0 ]; then
+        _info "已是精简状态(路由与出站防火墙均无 Geo + 精简私网规则已注入 + 连接缓冲已优化), 无需重复操作"
         return 0
     fi
     echo
@@ -896,6 +983,9 @@ _route_slim_flow() {
         echo -e "    ${CYAN}降低${NC} 每连接内部缓冲 $(_route_buffer_label "$buf") → ${XRAY_LOWMEM_BUFFER_KB}KB"
     fi
     [ "$mixed" -gt 0 ] && echo -e "    ${YELLOW}注意${NC} ${mixed} 条同时引用 Geo 的节点定向规则会删除"
+    if [ "$fwgeo" -gt 0 ]; then
+        echo -e "    ${CYAN}删除${NC} ${fwgeo} 条出站防火墙或 finalRules 中引用 Geo 的规则(混合地址整条删除)"
+    fi
     dnsgeo=$(_route_dns_geo_count)
     if [ "$dnsgeo" -gt 0 ]; then
         _warn "dns 段还有 ${dnsgeo} 处 geo 引用, 精简路由规则不足以完全免除 dat 加载"
@@ -911,6 +1001,12 @@ _route_slim_flow() {
         _tip "geosite.dat / geoip.dat 不再被加载, 内存占用应明显下降"
         if [ "$needs_buf" -eq 1 ] && [ "$(_route_buffer_kb)" = "$XRAY_LOWMEM_BUFFER_KB" ]; then
             _tip "每连接内部缓冲已降至 ${XRAY_LOWMEM_BUFFER_KB}KB, 高并发时内存增长更慢"
+        fi
+        if [ "$fwgeo" -gt 0 ]; then
+            left=$(_route_firewall_geo_count) || left="?"
+            if [ "$left" = "0" ]; then
+                _tip "出站防火墙里的 Geo 规则已一并删除"
+            fi
         fi
         if [ "$(_geo_auto_state 2>/dev/null)" = "on" ]; then
             _tip "当前 Geo 自动更新仍为开启; 已无 geo 规则时它没有实际意义, 可在 [9] Geo 数据管理关闭"
@@ -934,7 +1030,9 @@ _geo_ref_count() {
           (.dns?.servers[]? | select(type == "object")
             | (.domains?, .expectedIPs?, .expectIPs?, .unexpectedIPs?)
             | (if type == "string" then split(",")[] elif type == "array" then .[] else empty end)),
-          ((.dns?.hosts? // {}) | keys[]?) ]
+          ((.dns?.hosts? // {}) | keys[]?),
+          (.outbounds[]? | (.settings.firewall[]?, .settings.finalRules[]?) | .ip?
+            | (if type == "string" then split(",")[] elif type == "array" then .[] else empty end)) ]
         | map(select(type == "string")) | map(ltrimstr("!"))
         | map(select(startswith($p))) | length' 2>/dev/null) || { printf '0'; return 1; }
     [[ "$n" =~ ^[0-9]+$ ]] || { printf '0'; return 1; }
@@ -1404,8 +1502,8 @@ _geo_extra_delete() {
         return 1
     fi
     if [ "$refs" -gt 0 ]; then
-        _error "仍有 ${refs} 条路由/DNS 规则引用 ext:${target}:, 已取消删除"
-        _tip "请先在 [3] 删除对应路由规则, 或手工编辑 ${CONFIG_DIR}/05_routing.json"
+        _error "仍有 ${refs} 处路由、DNS 或出站防火墙引用 ext:${target}:, 已取消删除"
+        _tip "请先在 [3] 删除对应路由规则, 或在 [10] 修改出站防火墙; 也可手工编辑配置"
         return 1
     fi
     mech=$(_geo_auto_mechanism)
@@ -1499,10 +1597,47 @@ _firewall_add() {
         | with_entries(select(.value != "" and .value != [""]))'
 }
 
+# tag=block, 或当前生效规则只有一条无条件 block 时, 视为阻断出口。
+# 恢复默认会删掉 firewall, freedom 在没有规则时等于直连。
+_firewall_view_protected() {
+    jq -e --arg tag "$XRAY_BLOCK_TAG" '
+        def xd_bare:
+          type == "object"
+          and ((.action // "") | ascii_downcase) == "block"
+          and ((.network // null) == null or .network == "" or .network == [])
+          and ((.port // null) == null or .port == "" or .port == [])
+          and ((.ip // null) == null or .ip == "" or .ip == []);
+        def xd_effective:
+          if .rules != null then .rules elif .legacy != null then .legacy else [] end;
+        .tag == $tag
+        or ((xd_effective | length) == 1 and (xd_effective[0] | xd_bare))
+    ' <<< "$1" >/dev/null 2>&1
+}
+
 _firewall_commit() {
     local before="$1" rules="$2"
-    _mutate_config --require-capability firewall --argjson before "$before" --argjson rules "$rules" "$FIREWALL_VIEW_JQ"'
-        if (fw_view | map(select(.index == $before.index))) != [$before] then
+    if _firewall_view_protected "$before"; then
+        _error "该出站是阻断出口, 已拒绝修改"
+        return 1
+    fi
+    _mutate_config --require-capability firewall --arg btag "$XRAY_BLOCK_TAG"         --argjson before "$before" --argjson rules "$rules" "$FIREWALL_VIEW_JQ"'
+        def xd_bare:
+          type == "object"
+          and ((.action // "") | ascii_downcase) == "block"
+          and ((.network // null) == null or .network == "" or .network == [])
+          and ((.port // null) == null or .port == "" or .port == [])
+          and ((.ip // null) == null or .ip == "" or .ip == []);
+        def xd_live_protected:
+          .tag == $btag
+          or (
+            (if .settings.firewall != null then .settings.firewall
+             elif .settings.finalRules != null then .settings.finalRules
+             else [] end) as $live
+            | ($live | length) == 1 and ($live[0] | xd_bare)
+          );
+        if (.outbounds[$before.index] | xd_live_protected) then
+            error("阻断出站受保护")
+        elif (fw_view | map(select(.index == $before.index))) != [$before] then
             error("出站或规则已变化, 请重新选择")
         elif any($rules[]; (.action | ascii_downcase) == "allow") and
              any(.outbounds[]; (.protocol | ascii_downcase) == "vless" and .settings.reverse != null) then
@@ -1515,6 +1650,10 @@ _firewall_commit() {
 
 _firewall_edit() {
     local before="$1" op="$2" rules count sel idx dest level rule ans
+    if _firewall_view_protected "$before"; then
+        _warn "该出站是阻断出口, 不能修改或恢复默认, 否则未命中防火墙的流量会直连"
+        return 1
+    fi
     rules=$(jq -c '.rules // .legacy // []' <<< "$before") || return 1
     count=$(jq 'length' <<< "$rules") || return 1
     if [[ "$op" != 7 ]] && jq -e '.legacy != null or (.via // "") != ""' <<< "$before" >/dev/null; then
@@ -1582,6 +1721,9 @@ _firewall_menu() {
     while :; do
         before=$(jq -ce --argjson i "$idx" '.[$i]' <<< "$list") || return 1
         echo "  自定义规则按顺序首次命中生效, 未命中沿用核心默认策略。"
+        if _firewall_view_protected "$before"; then
+            echo "  该出站是阻断出口, 仅可查看; 修改或恢复默认会让流量直连。"
+        fi
         jq -r 'if (.via // "") != "" then "  dialerProxy 已启用, 核心忽略防火墙" else empty end,
             if .legacy != null then "  存在旧版 finalRules (firewall 优先)" else empty end,
             ((.rules // .legacy // []) | if length == 0 then "  无自定义规则"

@@ -111,6 +111,19 @@ elif [[ $# == 0 ]]; then
             *) return 1 ;;
         esac
     }
+    for target in v26.12.22 v26.12.21; do
+        printf '%s
+' '{"outbounds":[{"protocol":"blackhole"}]}' > "$file"
+        _xray_preflight "$XRAY_BIN" "$target"
+        [[ $(cat "$file") == '{"outbounds":[{"protocol":"blackhole"}]}' ]]
+    done
+    _xray_supports() {
+        case "$1" in
+            legacy_mux|legacy_nested) [[ $flavor == stable ]] ;;
+            multiplex|firewall|udp_dns) [[ $flavor == main ]] ;;
+            *) return 1 ;;
+        esac
+    }
     for flavor in stable main; do exercise; done
     # 即便菜单此前允许, 在锁内发现核心已换回稳定版也不得进入写入。
     _with_config_lock() { local config_lock=yes; "$@"; }

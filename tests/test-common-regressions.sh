@@ -586,5 +586,269 @@ geo_scalar_reference() (
 setup_case geo-scalar
 check 'scalar StringList Geo references are counted' geo_scalar_reference
 
+block_outbound_initialization() (
+    local mode="$1"
+    rm -f "$CONFIG_DIR"/*.json
+    mkdir -p "$BIN_DIR"
+    if [ "$mode" = missing ]; then
+        rm -f "$XRAY_BIN"
+    else
+        cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+        chmod +x "$XRAY_BIN"
+    fi
+    _init_config_if_empty >/dev/null 2>&1 || return 1
+    if [ "$mode" = missing ]; then
+        _config_jq -e --arg tag "$XRAY_BLOCK_TAG" '
+            [.outbounds[] | select(.tag == $tag)] == [{protocol:"blackhole", tag:$tag}]' >/dev/null
+    else
+        _config_jq -e --arg tag "$XRAY_BLOCK_TAG" --argjson rule "$XRAY_BLOCK_FIREWALL_RULE_JSON" '
+            [.outbounds[] | select(.tag == $tag)] ==
+            [{protocol:"freedom", tag:$tag, settings:{firewall:[$rule]}}]' >/dev/null
+    fi
+)
+setup_case block-init-missing
+check 'missing core initializes the block outbound as blackhole' block_outbound_initialization missing
+setup_case block-init-supported
+check 'strict firewall probe initializes canonical freedom block' block_outbound_initialization supported
+
+blackhole_migration_cases() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+    *'"action":"xd-probe"'*)
+        printf 'unknown action: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    rm -f "$TMP/blackhole-restarts"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { printf 'x\n' >> "$TMP/blackhole-restarts"; return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    local source="$TMP/blackhole-source.json" before
+    jq -n --arg tag "$XRAY_BLOCK_TAG" --arg custom 'Y3VzdG9tIHJlc3BvbnNl' '{
+      outbounds:[
+        {protocol:"blackhole", tag:"none-reply"},
+        {protocol:"blackhole", tag:"http-reply", settings:{response:{type:"HTTP"}}},
+        {protocol:"BlackHole", tag:"custom-reply", settings:{response:{type:"custom", customResponseData:$custom}},
+         streamSettings:{sockopt:{dialerProxy:"escape"}}, sendThrough:"203.0.113.8",
+         proxySettings:{tag:"escape"}, mux:{enabled:true}, secret:"drop-me"},
+        {protocol:"freedom", tag:$tag, settings:{domainStrategy:"AsIs",
+          finalRules:[{action:"block", ip:["203.0.113.8"]}]}},
+        {protocol:"freedom", tag:"conditional", settings:{firewall:[{action:"block", ip:["203.0.113.9"]}]}}
+      ]}' > "$source" || return 1
+    _config_write_merged "$(cat "$source")" || return 1
+    _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    [ "$(grep -c . "$TMP/blackhole-restarts" 2>/dev/null || true)" -eq 1 ] || return 1
+    _config_jq -e --arg tag "$XRAY_BLOCK_TAG" --argjson canon "$XRAY_BLOCK_FIREWALL_RULE_JSON" --arg custom 'Y3VzdG9tIHJlc3BvbnNl' '
+      .outbounds == [
+        {protocol:"freedom", tag:"none-reply", settings:{firewall:[$canon]}},
+        {protocol:"freedom", tag:"http-reply", settings:{firewall:[$canon + {reply:{type:"http"}}]}},
+        {protocol:"freedom", tag:"custom-reply", settings:{firewall:[$canon + {reply:{type:"custom", customResponseData:$custom}}]}},
+        {protocol:"freedom", tag:$tag, settings:{domainStrategy:"AsIs", firewall:[$canon]}},
+        {protocol:"freedom", tag:"conditional", settings:{firewall:[{action:"block", ip:["203.0.113.9"]}]}}
+      ]' >/dev/null || return 1
+    before=$(_config_merged) || return 1
+    _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    [ "$(grep -c . "$TMP/blackhole-restarts" 2>/dev/null || true)" -eq 1 ] && [ "$before" = "$(_config_merged)" ]
+)
+setup_case blackhole-migration
+check 'blackhole migration maps replies and is idempotent' blackhole_migration_cases
+
+blackhole_migration_keeps_unsupported() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"
+    chmod +x "$XRAY_BIN"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 1; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    local source="$TMP/blackhole-unsupported.json"
+    jq -n '{outbounds:[{protocol:"blackhole", tag:"legacy", settings:{response:{type:"none"}}}]}' > "$source"
+    _config_write_merged "$(cat "$source")" || return 1
+    _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    _config_jq -e --slurpfile expected "$source" '. == $expected[0]' >/dev/null
+)
+setup_case blackhole-unsupported
+check 'unsupported core keeps blackhole unchanged' blackhole_migration_keeps_unsupported
+
+blackhole_migration_rejects_bad_response() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+    *'"action":"xd-probe"'*)
+        printf 'unknown action: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { touch "$TMP/bad-response-backup"; return 0; }
+    _restart_xray_verified() { touch "$TMP/bad-response-restart"; return 0; }
+    _restore_config() { touch "$TMP/bad-response-restore"; return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    local source="$TMP/blackhole-bad.json"
+    jq -n '{outbounds:[{protocol:"blackhole", settings:{response:{type:"custom", customResponseData:"%%%"}}}]}' > "$source"
+    _config_write_merged "$(cat "$source")" || return 1
+    ! _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    [ ! -e "$TMP/bad-response-backup" ] &&
+        [ ! -e "$TMP/bad-response-restart" ] &&
+        [ ! -e "$TMP/bad-response-restore" ] &&
+        _config_jq -e --slurpfile expected "$source" '. == $expected[0]' >/dev/null
+)
+setup_case blackhole-bad-response
+check 'invalid blackhole response makes no change' blackhole_migration_rejects_bad_response
+
+blackhole_migration_respects_transaction() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+case "$(cat)" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 1; }
+    _backup_config() { touch "$TMP/txn-backup"; return 0; }
+    _restart_xray_verified() { touch "$TMP/txn-restart"; return 0; }
+    _restore_config() { touch "$TMP/txn-restore"; return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    local source="$TMP/blackhole-txn.json"
+    jq -n '{outbounds:[{protocol:"blackhole", tag:"legacy"}]}' > "$source"
+    _config_write_merged "$(cat "$source")" || return 1
+    ! _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    [ ! -e "$TMP/txn-backup" ] &&
+        [ ! -e "$TMP/txn-restart" ] &&
+        [ ! -e "$TMP/txn-restore" ] &&
+        _config_jq -e --slurpfile expected "$source" '. == $expected[0]' >/dev/null
+)
+setup_case blackhole-transaction
+check 'open transaction refuses blackhole migration' blackhole_migration_respects_transaction
+
+blackhole_basic_firewall_repairs_block() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"action":"xd-probe"'*)
+        printf 'unknown action: xd-probe\n' >&2
+        exit 23 ;;
+esac
+printf 'Configuration OK.\n'
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    _config_write_merged "$(jq -n --arg tag "$XRAY_BLOCK_TAG" '{
+      outbounds:[
+        {protocol:"blackhole", tag:"legacy"},
+        {protocol:"freedom", tag:$tag, settings:{finalRules:[{action:"block", port:"443"}]}}
+      ]}')" || return 1
+    _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    _config_jq -e --arg tag "$XRAY_BLOCK_TAG" '
+      .outbounds == [
+        {protocol:"blackhole", tag:"legacy"},
+        {protocol:"freedom", tag:$tag, settings:{firewall:[{action:"block"}]}}
+      ]' >/dev/null
+)
+setup_case blackhole-basic-repair
+check 'basic firewall support repairs block without migrating blackhole' blackhole_basic_firewall_repairs_block
+
+route_slim_firewall_geo() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+    *'"action":"xd-probe"'*)
+        printf 'unknown action: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    _with_config_lock() { "$@"; }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    uname() { printf 'x86_64\n'; }
+    _config_write_merged "$(jq -nc --arg v "$XRAY_CORE_MIN_VERSION" --arg tag "$XRAY_BLOCK_TAG" '{
+      version:{min:$v,max:""},
+      routing:{domainStrategy:"IPIfNonMatch",rules:[
+        {domain:["example.com"], outboundTag:"direct"}
+      ]},
+      outbounds:[
+        {protocol:"freedom", tag:$tag, settings:{
+          firewall:[
+            {action:"block", ip:["geoip:cn","203.0.113.8"]},
+            {action:"block", ip:["203.0.113.9"]}
+          ],
+          finalRules:[
+            {action:"block", ip:"ext:custom.dat:private"},
+            {action:"block", port:"853"}
+          ]}},
+        {protocol:"freedom", tag:"shadowed", settings:{
+          firewall:[],
+          finalRules:[{action:"block", ip:["geoip:private"]}]
+        }}
+      ]}')" || return 1
+    local stats
+    stats=$(_route_rules_stats) || return 1
+    [ "$stats" = "1 0 0 0" ] || return 1
+    [ "$(_route_firewall_geo_count)" = 3 ] || return 1
+    [ "$(_geo_ref_count geoip:)" = 2 ] || return 1
+    [ "$(_geo_ref_count ext:custom.dat:)" = 1 ] || return 1
+    _route_slim_geo_rules >/dev/null 2>&1 || return 1
+    _config_jq -e --arg tag "$XRAY_BLOCK_TAG" --argjson canon "$XRAY_BLOCK_FIREWALL_RULE_JSON" '
+      (.routing.rules | length) == 2
+      and .outbounds[0].settings.firewall == [$canon, {action:"block", ip:["203.0.113.9"]}]
+      and (.outbounds[0].settings | has("finalRules") | not)
+      and .outbounds[1].settings.firewall == []
+      and (.outbounds[1].settings | has("finalRules") | not)' >/dev/null || return 1
+    [ "$(_route_firewall_geo_count)" = 0 ] &&
+        [ "$(_geo_ref_count geoip:)" = 0 ] &&
+        [ "$(_geo_ref_count ext:custom.dat:)" = 0 ]
+)
+setup_case route-slim-firewall
+check 'slim routing removes firewall Geo and repairs canonical block' route_slim_firewall_geo
+
 printf 'common regressions passed %s, failed %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

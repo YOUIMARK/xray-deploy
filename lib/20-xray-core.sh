@@ -128,6 +128,11 @@ _xray_supports() {  # <能力> [当前或 staging 二进制]
         firewall)
             config='{"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"xd-probe"}]}}]}'
             expected='unknown action: xd-probe' ;;
+        block_firewall)
+            # 旧核心会忽略未知 logLevel 并返回 Configuration OK。那不能当成支持,
+            # 否则把 blackhole 换成 freedom 后, 防火墙不生效, 阻断出口变成直连。
+            config='{"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"block","logLevel":"xd-probe"}]}}]}'
+            expected='unknown firewall.logLevel: xd-probe' ;;
         udp_dns)
             config='{"dns":{"servers":["udp+local://"]}}'
             expected='missing UDP nameserver host' ;;
@@ -192,6 +197,8 @@ _xray_compat_checks() {
                 (if $v >= [26,11,9] and any(($s.firewall // $s.finalRules // [])[];
                     (.action|ascii_downcase) != "block" and (.blockDelay != null or .delay != null or (.logLevel // "") != ""))
                  then check("invalid"; $o+" 非 block 规则不能设置 delay、blockDelay 或 logLevel") else empty end)
+             elif $p == "blackhole" then
+                (if $v >= [26,12,22] then check("warn"; $o+" blackhole 已弃用, 下次启动会迁移为带阻断 firewall 的 freedom") else empty end)
              else empty end),
             (if .mux.enabled == true then check("legacy_mux"; $o+".mux") else empty end);
         (if (.version.min // "") != "" and (.version.min|ver) > $v then check("invalid"; "低于 version.min") else empty end),
@@ -1736,7 +1743,145 @@ _install_or_switch_xray_locked() {
 }
 
 # ---------------------------------------------------------------------------
-# 配置文件初始化: confs/ 没有任何非空 JSON 时写入空 inbounds、freedom/blackhole 与 log。
+# 阻断出站: 当前核心能解析 delay/logLevel 才写 freedom 防火墙, 否则继续写 blackhole。
+# 二进制不存在或探测失败都走 blackhole; 空 freedom 在旧核心上等于直连。
+_xray_block_outbound_json() {
+    if _xray_supports block_firewall; then
+        jq -cn --arg tag "$XRAY_BLOCK_TAG" --argjson rule "$XRAY_BLOCK_FIREWALL_RULE_JSON" \
+            '{protocol:"freedom", tag:$tag, settings:{firewall:[$rule]}}'
+    else
+        jq -cn --arg tag "$XRAY_BLOCK_TAG" '{protocol:"blackhole", tag:$tag}'
+    fi
+}
+
+# canon=带 delay:0 与 logLevel:none; basic=只有 action:block; none=不能安全补规则。
+_xray_block_repair_mode() {
+    if _xray_supports block_firewall; then
+        printf 'canon'
+    elif _xray_supports firewall; then
+        printf 'basic'
+    else
+        printf 'none'
+    fi
+}
+
+# 启动维护: 把 blackhole 迁成 freedom 的阻断防火墙, 并给 tag=block 但没有无条件阻断的
+# freedom/direct 补规则。response 按上游 blackhole.go 映射到 reply; 无 response 则不写 reply。
+# 重建出站时丢掉 streamSettings、sendThrough、proxySettings、mux 及其它 settings,
+# 避免 dialerProxy 让防火墙失效后直连。探测失败不改配置, 也不阻断启动。
+# 核心切换事务未收敛时, _mutate_config 的写闸门会拒绝; 不在切换过程中迁移。
+_auto_migrate_blackhole_outbounds() {
+    _config_present || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    local kind="" mode="none" migrate=0 filter
+    kind=$(_config_jq -r --arg tag "$XRAY_BLOCK_TAG" '
+        def xd_bare:
+          type == "object"
+          and ((.action // "") | ascii_downcase) == "block"
+          and ((.network // null) == null or .network == "" or .network == [])
+          and ((.port // null) == null or .port == "" or .port == [])
+          and ((.ip // null) == null or .ip == "" or .ip == []);
+        def xd_effective:
+          if .settings.firewall != null then .settings.firewall
+          elif .settings.finalRules != null then .settings.finalRules
+          else [] end;
+        def xd_needs:
+          .tag == $tag
+          and (((.protocol // "") | ascii_downcase) == "freedom"
+               or ((.protocol // "") | ascii_downcase) == "direct")
+          and (any(xd_effective[]?; xd_bare) | not);
+        (any(.outbounds[]?; ((.protocol // "") | ascii_downcase) == "blackhole")) as $b
+        | (any(.outbounds[]?; xd_needs)) as $r
+        | if $b and $r then "both" elif $b then "blackhole" elif $r then "repair" else "ok" end
+    ' 2>/dev/null) || {
+        _warn "无法读取出站, 已跳过 blackhole 迁移"
+        return 0
+    }
+    case "$kind" in
+        ok) return 0 ;;
+        blackhole|both|repair) ;;
+        *) _warn "无法判断 blackhole 迁移范围, 已跳过"; return 0 ;;
+    esac
+    if [ "$kind" = blackhole ] || [ "$kind" = both ]; then
+        if _xray_supports block_firewall; then
+            migrate=1
+        elif [ "$kind" = blackhole ]; then
+            _warn "仍有 blackhole 出站, 当前核心不能安全替换为阻断防火墙, 已保持原样"
+            return 0
+        else
+            _warn "仍有 blackhole 出站, 当前核心不能安全替换, 这些出站保持原样"
+        fi
+    fi
+    if [ "$kind" = repair ] || [ "$kind" = both ]; then
+        mode=$(_xray_block_repair_mode)
+        if [ "$mode" = none ]; then
+            _warn "阻断出站缺少无条件规则, 当前核心无法安全补齐"
+            if [ "$migrate" -eq 0 ]; then
+                return 0
+            fi
+        fi
+    fi
+    if [ "$migrate" -eq 0 ] && [ "$mode" = none ]; then
+        return 0
+    fi
+    filter=$(cat <<'EOF'
+def xd_reply($resp):
+  if $resp == null then null
+  else
+    (($resp.type // "") | ascii_downcase) as $t
+    | if $t == "none" or $t == "" then {type:"none"}
+      elif $t == "http" then {type:"http"}
+      elif $t == "custom" then
+        if (($resp.customResponseData // "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))
+        then {type:"custom", customResponseData: ($resp.customResponseData // "")}
+        else error("invalid blackhole custom response") end
+      else error("unknown blackhole response: " + $t)
+      end
+  end;
+def xd_bare:
+  type == "object"
+  and ((.action // "") | ascii_downcase) == "block"
+  and ((.network // null) == null or .network == "" or .network == [])
+  and ((.port // null) == null or .port == "" or .port == [])
+  and ((.ip // null) == null or .ip == "" or .ip == []);
+def xd_from_blackhole:
+  . as $old
+  | (xd_reply($old.settings.response)) as $reply
+  | ($canon + (if $reply == null then {} else {reply:$reply} end)) as $rule
+  | {protocol:"freedom", settings:{firewall:[$rule]}}
+  | if ($old.tag | type) == "string" then . + {tag:$old.tag} else . end;
+def xd_effective:
+  if .settings.firewall != null then .settings.firewall
+  elif .settings.finalRules != null then .settings.finalRules
+  else [] end;
+def xd_repair:
+  if $mode == "none" or .tag != $tag then .
+  elif ((.protocol // "") | ascii_downcase) != "freedom"
+       and ((.protocol // "") | ascii_downcase) != "direct" then .
+  elif any(xd_effective[]?; xd_bare) then .
+  else
+    (if $mode == "canon" then $canon else {action:"block"} end) as $add
+    | .settings.firewall = [$add] + (.settings.firewall // [])
+    | del(.settings.finalRules)
+  end;
+.outbounds = [(.outbounds // [])[]
+  | if $migrate != 0 and ((.protocol // "") | ascii_downcase) == "blackhole" then xd_from_blackhole
+    else . end
+  | xd_repair]
+EOF
+)
+    if _mutate_config --argjson canon "$XRAY_BLOCK_FIREWALL_RULE_JSON" \
+        --arg tag "$XRAY_BLOCK_TAG" --argjson migrate "$migrate" --arg mode "$mode" \
+        "$filter"; then
+        _info "已将可迁移的阻断出站写成 freedom 防火墙规则"
+        return 0
+    fi
+    _warn "blackhole 迁移失败, 配置已回滚, 下次启动再试"
+    return 1
+}
+
+# 配置文件初始化: confs/ 没有任何非空 JSON 时写入空 inbounds、direct/block 与 log。
+# block 在支持阻断防火墙的核心上是 freedom, 否则仍是 blackhole。
 # 初始化是 read-decide-write; 普通入口取可重入 config lock, core-held 例外见函数内锁序说明。
 # ---------------------------------------------------------------------------
 _init_config_if_empty() {
@@ -1782,18 +1927,19 @@ _init_config_if_empty_locked() {
     {
       "protocol": "freedom",
       "tag": "direct"
-    },
-    {
-      "protocol": "blackhole",
-      "tag": "block"
     }
   ]
 }'
     # 注入默认 DNS 段与默认规则; jq 失败时不能落地"没有 routing 规则"的半份配置 ——
     # 那会让首次安装的机器悄悄失去 BT/广告/私网拦截, 故显式失败由调用方处理。
-    local content
+    local block content
+    block=$(_xray_block_outbound_json) || {
+        _error "生成阻断出站失败, 未写入 $CONFIG_DIR"
+        return 1
+    }
     content=$(jq --argjson d "$XRAY_DEFAULT_DNS_JSON" --argjson r "$XRAY_DEFAULT_ROUTING_RULES_JSON" \
-        '.dns = $d | .routing.rules = $r' <<< "$base") || {
+        --argjson block "$block" \
+        '.dns = $d | .routing.rules = $r | .outbounds += [$block]' <<< "$base") || {
         _error "生成默认配置失败(jq 不可用?), 未写入 $CONFIG_DIR"
         return 1
     }

@@ -126,8 +126,9 @@ _main_menu() {
         _tip "请在交互式终端中运行 xd(或为 stdin 连接一个 tty)"
         exit 1
     fi
-    # 启动链：reset → core → port → tag → adopt → env。
+    # 启动链：reset → core → port → tag → adopt → env → blackhole 迁移。
     # reset/core 先分别恢复；任一失败阻塞 port 至 env，port/tag/adopt 失败停止后续。
+    # blackhole 迁移失败只警告, 不阻断菜单; 核心事务未收敛时写闸门会拒绝本次迁移。
     RESET_RECOVERY_FAILED=0
     local reset_rc=0
     if ! declare -F _reset_config_recover >/dev/null 2>&1; then
@@ -193,6 +194,11 @@ _main_menu() {
         elif ! _auto_ensure_config_env; then
             STARTUP_MAINT_BLOCKED=1
             _error "配置环境维护失败, 已停止后续启动维护"
+        fi
+    fi
+    if [ "$STARTUP_MAINT_BLOCKED" -eq 0 ] && declare -F _auto_migrate_blackhole_outbounds >/dev/null 2>&1; then
+        if ! _auto_migrate_blackhole_outbounds; then
+            _warn "blackhole 出站迁移未完成, 已保留原配置, 下次启动再试"
         fi
     fi
     local choice
