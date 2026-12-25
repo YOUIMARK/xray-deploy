@@ -379,7 +379,7 @@ check 'rejected delete keeps the outside file' test -f "$DEPLOY_DIR/evil.dat"
 printf '== child suites ==\n'
 for suite in test-node-alignment.sh test-outbound-alignment.sh test-cloudflared-alignment.sh \
     test-menu-alignment.sh test-warp-alignment.sh test-common-regressions.sh test-core-regressions.sh \
-    test-installer-alignment.sh test-properties.sh test-invariants.sh \
+    test-installer-alignment.sh test-users.sh test-properties.sh test-invariants.sh \
     test-compat.sh test-udp-dns.sh test-firewall.sh; do
     if bash "$ROOT/tests/$suite" > "$TMP/$suite.log" 2>&1; then
         tail -n 1 "$TMP/$suite.log"

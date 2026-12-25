@@ -32,7 +32,50 @@ LIB_DIR="$SCRIPT_DIR/lib"
 [ -d "$LIB_DIR" ] || LIB_DIR="/opt/xray-deploy/lib"
 
 # LIB_MODULES 与安装器一致；source 失败即拒绝不完整安装。
-LIB_MODULES="00-common 10-system 20-xray-core 30-geo 35-warp 40-cloudflared 45-logrotate 50-nodes 51-reality-pq 52-outbounds 90-menu"
+LIB_MODULES="00-common 10-system 20-xray-core 30-geo 35-warp 40-cloudflared 45-logrotate 50-nodes 51-reality-pq 52-outbounds 55-users 56-user-menu 57-user-service 90-menu"
+
+_bootstrap_check_install() {
+    local _DEPLOY_ROOT _txn_dir _txn_name _txn_suffix _txn_marker
+    _DEPLOY_ROOT="$(dirname "$LIB_DIR")"
+    for _txn_dir in "$_DEPLOY_ROOT"/.install-rollback.*; do
+        [ -e "$_txn_dir" ] || [ -L "$_txn_dir" ] || continue
+        _txn_name="${_txn_dir##*/}"
+        _txn_suffix="${_txn_name#.install-rollback.}"
+        case "$_txn_suffix" in ''|*[!0-9]*) continue ;; esac
+        _txn_marker="$_txn_dir/.INSTALLING"
+        [ -e "$_txn_marker" ] || [ -L "$_txn_marker" ] || continue
+        if [ ! -d "$_txn_dir" ] || [ -L "$_txn_dir" ] || [ ! -f "$_txn_marker" ] || [ -L "$_txn_marker" ]; then
+            echo "[错误] 安装事务标记或目录类型无效, 模块加载中止: $_txn_marker" >&2
+            echo "       请检查恢复目录并重新运行 install.sh --update" >&2
+            exit 1
+        fi
+        echo "[错误] 检测到未完成安装事务: $_txn_marker" >&2
+        echo "       请重新运行 install.sh --update, 让它先恢复更新前文件" >&2
+        exit 1
+    done
+}
+
+# 核心重启可能已持有配置锁，同时另一个会话正持安装锁等待配置锁。
+# 启动钩子只读账本并原子校准名单，不再进入安装/配置/核心锁或依赖安装流程。
+if [[ $# == 1 && ( $1 == users-prepare || $1 == users-run ) ]]; then
+    _bootstrap_check_install
+    for _m in 00-common 10-system 20-xray-core 55-users 57-user-service; do
+        . "$LIB_DIR/$_m.sh" || exit 1
+    done
+    _bootstrap_check_install
+    # 加载期间完成了发布时，重新从同一代入口加载模块。
+    if [[ -n $_BOOTSTRAP_ENTRY_ID && $(stat -Lc '%d:%i' "$SELF_PATH") != "$_BOOTSTRAP_ENTRY_ID" ]]; then
+        exec "$SELF_PATH" "$@"
+    fi
+    _check_root
+    INIT_SYSTEM=$(_detect_init_system)
+    _users_prepare || exit 1
+    if [[ $1 == users-run ]]; then
+        _users_openrc_prepare || exit 1
+        exec "$XRAY_BIN" run -confdir "$CONFIG_DIR"
+    fi
+    exit 0
+fi
 
 # source 前持安装读锁，避免混用不同发布代的文件。
 _BOOTSTRAP_LOCK_ROOT="/var/lock/xray-deploy"
@@ -88,25 +131,7 @@ if [ -n "$_BOOTSTRAP_ENTRY_ID" ]; then
     fi
 fi
 
-_DEPLOY_ROOT="$(dirname "$LIB_DIR")"
-for _txn_dir in "$_DEPLOY_ROOT"/.install-rollback.*; do
-    [ -e "$_txn_dir" ] || [ -L "$_txn_dir" ] || continue
-    _txn_name="${_txn_dir##*/}"
-    _txn_suffix="${_txn_name#.install-rollback.}"
-    case "$_txn_suffix" in ''|*[!0-9]*) continue ;; esac
-    _txn_marker="$_txn_dir/.INSTALLING"
-    [ -e "$_txn_marker" ] || [ -L "$_txn_marker" ] || continue
-    if [ ! -d "$_txn_dir" ] || [ -L "$_txn_dir" ] || [ ! -f "$_txn_marker" ] || [ -L "$_txn_marker" ]; then
-        echo "[错误] 安装事务标记或目录类型无效, 模块加载中止: $_txn_marker" >&2
-        echo "       请检查恢复目录并重新运行 install.sh --update" >&2
-        exit 1
-    fi
-    echo "[错误] 检测到未完成安装事务: $_txn_marker" >&2
-    echo "       请重新运行 install.sh --update, 让它先恢复更新前文件" >&2
-    exit 1
-done
-
-unset _DEPLOY_ROOT
+_bootstrap_check_install
 
 # source 公共层(定义所有常量与 DEPLOY_DIR 等)
 for _m in $LIB_MODULES; do
@@ -158,6 +183,12 @@ _cron_init() {
 main() {
     # 菜单与 cron 子命令都必须 root(写 /opt、重启服务)
     _check_root
+    if [[ $# == 1 && $1 == users-watch ]]; then
+        # shellcheck disable=SC2034
+        INIT_SYSTEM=$(_detect_init_system)
+        _users_watch
+        exit $?
+    fi
     # 子命令: geo-update(cron 调用)
     if [ "${1:-}" = "geo-update" ]; then
         [ "$#" -eq 1 ] || { _error "geo-update 不接受额外参数: $*"; exit 2; }

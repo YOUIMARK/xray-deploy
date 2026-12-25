@@ -228,6 +228,7 @@ _main_menu() {
         echo
         echo -e "  ${CYAN}【核心管理】${NC}"
         _menu_row 18 "Xray 核心管理" 19 "卸载"
+        _menu_row 20 "用户管理（可选）"
         echo
         echo -e "  ${GREEN}[0]${NC} 退出"
         echo
@@ -255,6 +256,7 @@ _main_menu() {
             17) _check_script_update ;;
             18) _xray_core_menu ;;
             19) _uninstall_menu ;;
+            20) _users_menu; continue ;;
             0) echo -e "${CYAN}再见${NC}"; exit 0 ;;
             *) _warn "无效选择"; _press_any_key ;;
         esac
@@ -534,13 +536,14 @@ _uninstall_menu() {
             fi
             case "$ans" in
                 y|Y)
-                    # Xray 卸载 rc 1 报残留；cloudflared 独立，仍执行用户请求。
+                    # 托管保护返回 2 时尚未开始卸载，不能只拆掉 cloudflared。
                     local xray_rc=0
                     if [ "$uninstall_mode" = all ]; then
                         _uninstall_xray || xray_rc=$?
                     else
                         _uninstall_xray keep-panel || xray_rc=$?
                     fi
+                    if [ "$xray_rc" -eq 2 ]; then _press_any_key; return 1; fi
                     if [ "$xray_rc" -ne 0 ]; then
                         _error "Xray 卸载未完成(见上方原因), 部署目录可能仍然存在, 请处理后重试"
                     fi
@@ -866,6 +869,10 @@ _reset_config_recover_locked() {
 }
 
 _reset_config_locked() {
+    if [ -e "$STATE_DIR/users.json" ]; then
+        _error "请先关闭用户管理，再重置节点与配置"
+        return 1
+    fi
     local had_config=0 nodes_moved=0 snapshot journal had_json
     snapshot=$(_reset_snapshot_path)
     journal=$(_reset_journal_path)

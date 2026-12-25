@@ -210,9 +210,18 @@ _xray_compat_checks() {
     '
 }
 
+_xray_users_check_version() {
+    _xray_core_path_present "$STATE_DIR/users.json" || return 0
+    if ! _xray_version_at_least "$1" 26.12.22; then
+        _error "用户托管要求 Xray-core v26.12.22 及以上, 已拒绝: ${1:-未知版本}"
+        return 1
+    fi
+}
+
 _xray_preflight() {  # <staging 二进制> <目标 tag>, 在核心锁内、创建账本前运行
     local bin="$1" tag="$2" checks key field rc=0 kind
     local -A supported=()
+    _xray_users_check_version "$tag" || return 1
     checks=$(_xray_compat_checks "$tag" 2>/dev/null) || {
         _error "无法读取配置或解析版本约束, 已取消核心切换"; return 1; }
     while IFS=$'\t' read -r kind field; do
@@ -1610,6 +1619,8 @@ _install_or_switch_xray() {
         _error "仅支持 Xray-core v${XRAY_CORE_MIN_VERSION} 及以上, 已拒绝: $tag"
         return 1
     fi
+    # 锁外提前拒绝降级, 下载期间若启用了托管, 锁内 preflight 会再次检查。
+    _xray_users_check_version "$tag" || return 1
     # ---- 阶段一(锁外): 下载/校验/解压到自有 staging ----
     staged=$(_xray_stage_release "$tag")
     if [ -z "$staged" ] || [ ! -f "${staged}/xray" ]; then
@@ -2496,8 +2507,18 @@ EOF
     return 0
 }
 
+_xray_openrc_command() {
+    if [ "$1" = managed ]; then
+        printf 'command="%s/xray-deploy.sh"\ncommand_args="users-run"\n' "$DEPLOY_DIR"
+    else
+        printf 'command="%s"\ncommand_args="run -confdir %s"\n' "$XRAY_BIN" "$CONFIG_DIR"
+    fi
+}
+
 _create_xray_openrc_service() {
     local rc_ulimit_line="" sd_env_line="export XRAY_JSON_STRICT=true"
+    local mode=plain
+    _xray_core_path_present "$STATE_DIR/users.json" && mode=managed
     local mem_line="" _ml
     local _nf; _nf=$(_safe_nofile)
     # 抬到"目标 65535 或当前 hard 上限"(见 _safe_nofile); 只有完全探测不到时才留空
@@ -2529,8 +2550,7 @@ no_new_privs=yes
 ${sd_env_line}
 ${mem_line}
 
-command="${XRAY_BIN}"
-command_args="run -confdir ${CONFIG_DIR}"
+$(_xray_openrc_command "$mode")
 required_dirs="${CONFIG_DIR}"
 
 depend() {
@@ -2551,8 +2571,8 @@ EOF
 
 _create_xray_service() {
     case "$INIT_SYSTEM" in
-        systemd) _create_xray_systemd_service ;;
-        openrc)  _create_xray_openrc_service ;;
+        systemd) _create_xray_systemd_service || return 1 ;;
+        openrc)  _create_xray_openrc_service || return 1 ;;
         direct)
             # 无 init 系统:不做 service,提示手动运行
             local _ml mem_hint=""
@@ -2565,6 +2585,10 @@ _create_xray_service() {
             return 1
             ;;
     esac
+    # 重装时补齐独立设施。失败交给现有核心事务恢复主服务和二进制。
+    if _xray_core_path_present "$STATE_DIR/users.json"; then
+        _users_service_enable || return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2666,6 +2690,9 @@ _manage_xray() {
                 fi
                 _with_core_lock _manage_xray "$@"
                 return $?
+            fi
+            if [[ $action != start && ${XD_USERS_PUBLISH:-0} != 1 && -f $STATE_DIR/users.json ]]; then
+                _users_checkpoint || _warn "停止前用户流量补采失败，将沿用上次记账结果"
             fi
             ;;
     esac
@@ -3007,6 +3034,10 @@ _uninstall_xray_config_locked() {
 
 _uninstall_xray_locked() {
     local mode="${1:-all}"
+    if _xray_core_path_present "$STATE_DIR/users.json"; then
+        _error "请先关闭用户托管, 再卸载 Xray 核心或面板"
+        return 2  # 托管保护，联合卸载也必须整体取消
+    fi
     # 所有 helper 能力检查必须早于停止/删除等不可逆动作: 缺失时直接中止,
     # 避免停掉服务、删掉入口后才发现卸载无法完成, 留下半卸载状态。
     case "$mode" in keep-panel|all) ;; *) _error "未知卸载模式: $mode"; return 1 ;; esac

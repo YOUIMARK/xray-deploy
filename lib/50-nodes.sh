@@ -4747,6 +4747,12 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
         return 1
     fi
     inb=$(jq -c '.[0]' <<< "$inb") || return 1
+    # 本人停用时第一位可能是其他用户。重建节点链接始终使用托管前的凭据。
+    if [ -f "$STATE_DIR/users.json" ]; then
+        inb=$(jq -ce --slurpfile meta "$f" --slurpfile s "$STATE_DIR/users.json" '
+            ($s[0].nodes[$meta[0].id // ""] // null) as $node |
+            if $node then .settings.clients=[$node.original] else . end' <<< "$inb") || return 1
+    fi
     proto=$(_detect_inbound_protocol "$tag")
     case "$proto" in
         ""|tunnel)
@@ -5168,6 +5174,7 @@ _delete_node_apply_multi() {
             return 1
         fi
     done
+    if [ -e "$STATE_DIR/users.json" ]; then _users_guard_delete "${del_tags[@]}" || return 1; fi
     # 与全删入口同一判据: teardown 在锁内, 逐项判定。
     if ! _hy2_hop_teardown_all "${del_tags[@]}"; then
         _error "所选节点都无法安全清理端口跳跃规则, 已取消删除(节点未动)"
@@ -5227,6 +5234,7 @@ _delete_node_apply_multi() {
 
 _delete_node_apply_single() {
     local tag="$1" expect="${2:-}" now
+    if [ -e "$STATE_DIR/users.json" ]; then _users_guard_delete "$tag" || return 1; fi
     # 身份绑定：缺指纹或与当前内容不符一律拒绝 —— 防止误删并发重建的同名节点。
     if [ -z "$expect" ]; then
         _error "缺少节点身份指纹, 拒绝删除(请重新选择): $tag"
