@@ -1746,6 +1746,8 @@ _install_or_switch_xray_locked() {
 # 阻断出站: 当前核心能解析 delay/logLevel 才写 freedom 防火墙, 否则继续写 blackhole。
 # 二进制不存在或探测失败都走 blackhole; 空 freedom 在旧核心上等于直连。
 _xray_block_outbound_json() {
+    # 探测必须与随后的配置写入使用同一把锁。核心切换会替换 XRAY_BIN,
+    # 锁外探测成功后, 另一个会话仍可能换成忽略 firewall 的旧核心。
     if _xray_supports block_firewall; then
         jq -cn --arg tag "$XRAY_BLOCK_TAG" --argjson rule "$XRAY_BLOCK_FIREWALL_RULE_JSON" \
             '{protocol:"freedom", tag:$tag, settings:{firewall:[$rule]}}'
@@ -1756,6 +1758,7 @@ _xray_block_outbound_json() {
 
 # canon=带 delay:0 与 logLevel:none; basic=只有 action:block; none=不能安全补规则。
 _xray_block_repair_mode() {
+    # 与初始化共用同一约束: 调用方必须已持有 core lock, 避免探测与写入之间换核心。
     if _xray_supports block_firewall; then
         printf 'canon'
     elif _xray_supports firewall; then
@@ -1770,9 +1773,19 @@ _xray_block_repair_mode() {
 # 重建出站时丢掉 streamSettings、sendThrough、proxySettings、mux 及其它 settings,
 # 避免 dialerProxy 让防火墙失效后直连。探测失败不改配置, 也不阻断启动。
 # 核心切换事务未收敛时, _mutate_config 的写闸门会拒绝; 不在切换过程中迁移。
+# 探测不能提前到锁外: 先取配置锁, 再在 core lock 内探测并写入。
 _auto_migrate_blackhole_outbounds() {
+    _with_config_lock _auto_migrate_blackhole_outbounds_locked
+}
+
+_auto_migrate_blackhole_outbounds_locked() {
     _config_present || return 0
     command -v jq >/dev/null 2>&1 || return 0
+    # 配置锁只串行配置写入, 不阻止另一个会话替换核心。能力判断必须在 core lock 内。
+    if [ "${XRAY_DEPLOY_CORE_LOCK_HELD:-0}" != 1 ]; then
+        _with_config_write_barrier _auto_migrate_blackhole_outbounds_locked
+        return $?
+    fi
     local kind="" mode="none" migrate=0 filter
     kind=$(_config_jq -r --arg tag "$XRAY_BLOCK_TAG" '
         def xd_bare:
@@ -1899,6 +1912,12 @@ _init_config_if_empty() {
 _init_config_if_empty_locked() {
     if _config_present; then
         return 0
+    fi
+    # 配置锁不能阻止核心替换。探测与首次写入都必须等到 core lock,
+    # 否则探测后换上的旧核心会忽略 firewall, 使阻断出口变成直连。
+    if [ "${XRAY_DEPLOY_CORE_LOCK_HELD:-0}" != 1 ]; then
+        _with_config_write_barrier _init_config_if_empty_locked
+        return $?
     fi
     _ensure_dirs || return 1
     # 美化多行格式(便于手动编辑) + dns 段 + routing 规则(bt/广告/私网/CN 走 block)

@@ -13,6 +13,8 @@ command -v jq >/dev/null 2>&1 || { printf 'FAIL - jq is required\n' >&2; exit 1;
 . "$ROOT/lib/30-geo.sh"
 . "$ROOT/lib/50-nodes.sh"
 
+eval "$(declare -f _xray_supports | sed '1s/^_xray_supports/_real_xray_supports/')"
+
 _fsync_path() { :; }
 _deploy_lock_root() { printf '%s' "$TMP/locks"; }
 mkdir -p "$TMP/locks"
@@ -620,6 +622,46 @@ check 'missing core initializes the block outbound as blackhole' block_outbound_
 setup_case block-init-supported
 check 'strict firewall probe initializes canonical freedom block' block_outbound_initialization supported
 
+block_initialization_probe_stays_locked() (
+    rm -f "$CONFIG_DIR"/*.json
+    mkdir -p "$BIN_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    local trace="$TMP/init-lock-order"
+    : > "$trace"
+    _with_config_lock() { printf 'lock\n' >> "$trace"; "$@"; }
+    _with_core_lock() {
+        printf 'core-lock\n' >> "$trace"
+        XRAY_DEPLOY_CORE_LOCK_HELD=1 "$@"
+    }
+    _xray_supports() {
+        printf 'probe:%s\n' "$1" >> "$trace"
+        _real_xray_supports "$@"
+    }
+    _init_config_if_empty >/dev/null 2>&1 || return 1
+    first=$(cat "$trace")
+    rm -f "$CONFIG_DIR"/*.json
+    : > "$trace"
+    XRAY_DEPLOY_CORE_LOCK_HELD=1 _init_config_if_empty >/dev/null 2>&1 || return 1
+    [ "$first" = $'lock\ncore-lock\nprobe:block_firewall' ] &&
+        [ "$(cat "$trace")" = probe:block_firewall ] &&
+        _config_jq -e --arg tag "$XRAY_BLOCK_TAG" --argjson rule "$XRAY_BLOCK_FIREWALL_RULE_JSON" '
+            [.outbounds[] | select(.tag == $tag)] ==
+            [{protocol:"freedom", tag:$tag, settings:{firewall:[$rule]}}]' >/dev/null
+)
+setup_case block-init-lock-order
+check 'block probe happens inside the config lock during initialization' block_initialization_probe_stays_locked
+
+
 blackhole_migration_cases() (
     mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
     cat > "$XRAY_BIN" <<'EOF'
@@ -753,6 +795,47 @@ EOF
 )
 setup_case blackhole-transaction
 check 'open transaction refuses blackhole migration' blackhole_migration_respects_transaction
+
+blackhole_migration_probe_stays_locked() (
+    mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
+    cat > "$XRAY_BIN" <<'EOF'
+#!/bin/sh
+input=$(cat)
+case "$input" in
+    *'"logLevel":"xd-probe"'*)
+        printf 'unknown firewall.logLevel: xd-probe\n' >&2
+        exit 23 ;;
+    *'"action":"xd-probe"'*)
+        printf 'unknown action: xd-probe\n' >&2
+        exit 23 ;;
+esac
+exit 0
+EOF
+    chmod +x "$XRAY_BIN"
+    local trace="$TMP/migration-lock-order"
+    : > "$trace"
+    _with_config_lock() { printf 'lock\n' >> "$trace"; "$@"; }
+    _with_core_lock() {
+        printf 'core-lock\n' >> "$trace"
+        XRAY_DEPLOY_CORE_LOCK_HELD=1 "$@"
+    }
+    _txn_allow_config_write() { return 0; }
+    _backup_config() { return 0; }
+    _restart_xray_verified() { printf 'restart\n' >> "$trace"; return 0; }
+    _reset_journal_path() { printf '%s' "$TMP/no-reset-journal"; }
+    _xray_supports() {
+        printf 'probe:%s\n' "$1" >> "$trace"
+        _real_xray_supports "$@"
+    }
+    _config_write_merged "$(jq -n '{outbounds:[{protocol:"blackhole", tag:"legacy"}]}')" || return 1
+    _auto_migrate_blackhole_outbounds >/dev/null 2>&1 || return 1
+    [ "$(cat "$trace")" = $'lock\ncore-lock\nprobe:block_firewall\nlock\ncore-lock\nrestart' ] &&
+        _config_jq -e --argjson rule "$XRAY_BLOCK_FIREWALL_RULE_JSON" '
+            .outbounds == [{protocol:"freedom", tag:"legacy", settings:{firewall:[$rule]}}]' >/dev/null
+)
+setup_case blackhole-lock-order
+check 'blackhole migration probes only after acquiring the config lock' blackhole_migration_probe_stays_locked
+
 
 blackhole_basic_firewall_repairs_block() (
     mkdir -p "$BIN_DIR" "$STATE_DIR" "$NODES_DIR"
