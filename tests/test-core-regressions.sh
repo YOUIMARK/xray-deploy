@@ -600,6 +600,45 @@ trap cleanup EXIT
         [ ! -e "$pidfile" ]
     )
 
+    openrc_respawn_guard() (
+        local actions="$TMP/openrc-actions" marker="$TMP/openrc-child"
+        INIT_SYSTEM=openrc XRAY_DEPLOY_CORE_LOCK_HELD=1 RUNNING=false
+        eval "$verified_restart_definition"
+        _xray_openrc_supervising() { return 0; }
+        rc-service() { echo "$2" >> "$actions"; }
+        sleep() { :; }
+        _xray_proc_identity() { if [ -s "$actions" ]; then echo 2:2; else echo 1:1; fi; }
+        _xray_openrc_child_identity() {
+            if [ ! -e "$marker" ]; then touch "$marker"; return 1; fi
+            echo 3:3
+        }
+        _manage_xray start && return 1
+        [ ! -s "$actions" ] || return 1
+        _manage_xray restart || return 1
+        [ "$(command cat "$actions")" = restart ] || return 1
+        : > "$actions"
+        rm -f "$marker"
+        _xray_is_running() { [ -e "$marker" ]; }
+        _restart_xray_verified || return 1
+        [ "$(command cat "$actions")" = $'restart\nstatus' ] || return 1
+        : > "$actions"
+        _xray_openrc_child_identity() { return 1; }
+        _restart_xray_verified && return 1
+        [ "$(command cat "$actions")" = restart ] || return 1
+        # 即使进程始终可见, 观察期内换过子进程或 OpenRC 仍为 stopped 都须失败。
+        : > "$actions"
+        _xray_openrc_child_identity() {
+            if [ -e "$marker" ]; then rm -f "$marker"; echo 3:3; else echo 4:4; fi
+        }
+        _xray_is_running() { return 0; }
+        _restart_xray_verified && return 1
+        [ "$(command cat "$actions")" = restart ] || return 1
+        : > "$actions"
+        rc-service() { echo "$2" >> "$actions"; [ "$2" != status ]; }
+        _restart_xray_verified && return 1
+        [ "$(command cat "$actions")" = $'restart\nstatus' ]
+    )
+
     # P0: 8s 采样必须建立在真实 restart 之后; 只采样会把"旧进程仍 running"误判为成功。
     restart_verified_restarts_first() (
         local actions="$TMP/restart-actions" marker="$TMP/restart-identity"
@@ -979,6 +1018,7 @@ trap cleanup EXIT
     check 'drop_caches runs only for a confirmed host' drop_caches_probe
     check 'invalid direct pidfile is rejected without takeover' invalid_pidfile_rejected
     check 'dead-PID direct pidfile is cleared instead of blocking recovery' direct_stale_pidfile_cleaned
+    check 'OpenRC 退避期间不 zap 或重复启动, 等待真实子进程' openrc_respawn_guard
     check 'verified restart actually restarts before sampling' restart_verified_restarts_first
     check 'verified restart rejects unchanged old process identity' restart_verified_rejects_unchanged_identity
     check 'verified restart fails closed when identity is unreadable' restart_verified_requires_readable_identity

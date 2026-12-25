@@ -2617,6 +2617,37 @@ _xray_is_running() {
     _proc_any_named xray "$XRAY_BIN"
 }
 
+# 子进程退出后 supervisor 仍会等待 respawn。此时 zap 会让 OpenRC 丢失管理状态。
+_xray_openrc_supervising() {
+    local pid="${1:-}" comm
+    if [ -z "$pid" ]; then
+        pid=$(_xd_pidfile_pid /run/xray.pid) && [ -n "$pid" ] || return 1
+    fi
+    read -r comm 2>/dev/null < "/proc/$pid/comm" || return 1
+    [[ "$comm" = supervise-daemo* || $(readlink "/proc/$pid/exe" 2>/dev/null) = */supervise-daemon ]]
+}
+
+_xray_openrc_child_identity() {
+    # 只认当前守护进程直接拉起的 Xray, 防止把跨 respawn 存活的父进程误当成核心。
+    local parent born p comm pid st found=""
+    parent=$(_xd_pidfile_pid /run/xray.pid) || return 1
+    born=$(_proc_starttime "$parent") || return 1
+    _xray_openrc_supervising "$parent" || return 1
+    for p in /proc/[0-9]*; do
+        read -r comm 2>/dev/null < "$p/comm" || continue
+        [ "$comm" = xray ] || continue
+        pid=${p##*/}
+        st=$(_proc_starttime "$pid") || continue
+        [ "$(_proc_ppid "$pid")" = "$parent" ] || continue
+        _proc_exe_is_strict "$pid" "$XRAY_BIN" || continue
+        [ -z "$found" ] || return 1
+        found="$pid:$st"
+    done
+    [ -n "$found" ] && [ "$(_xd_pidfile_pid /run/xray.pid)" = "$parent" ] &&
+        _xd_pid_unchanged "$parent" "$born" && _xd_pid_unchanged "${found%:*}" "${found#*:}" || return 1
+    printf '%s' "$found"
+}
+
 # ---------------------------------------------------------------------------
 # 服务管理:start/stop/restart/status
 # ---------------------------------------------------------------------------
@@ -2661,11 +2692,16 @@ _manage_xray() {
                 # 会被拒; 仅在"确无真实 xray 业务进程"时 zap 复位状态机(健康运行时绝不 zap,
                 # 否则 OpenRC 误判 stopped 会再起一个实例造成端口冲突)。
                 start)
+                    if _xray_openrc_supervising; then
+                        _xray_openrc_child_identity >/dev/null 2>&1 || return 1
+                        rc-service xray status >/dev/null 2>&1
+                        return $?
+                    fi
                     _xray_is_running || rc-service xray zap >/dev/null 2>&1 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&-
                     rc-service xray start 2>/dev/null 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&- ;;
                 stop)    rc-service xray stop 2>/dev/null 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&- ;;
                 restart)
-                    _xray_is_running || rc-service xray zap >/dev/null 2>&1 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&-
+                    _xray_is_running || _xray_openrc_supervising || rc-service xray zap >/dev/null 2>&1 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&-
                     rc-service xray restart 2>/dev/null 9>&- {CORE_LOCK_FD}>&- {DEPLOY_INSTALL_LOCK_FD}>&- ;;
                 status)
                     # 只认真实 xray 业务进程, 不认 supervise-daemon 父进程(否则崩溃循环被误报 running)
@@ -2807,22 +2843,38 @@ _restart_xray_verified() {
         return $?
     fi
     # 运行中的服务必须先拿到身份, 否则无法证明旧进程已退出; 身份不可读直接拒绝。
-    local before="" after="" i was_running=0
+    local before="" after="" i was_running=0 child=""
     if [ "$(_manage_xray status 2>/dev/null)" = "running" ]; then was_running=1; fi
     before=$(_xray_proc_identity 2>/dev/null) || before=""
     if [ "$was_running" -eq 1 ] && [ -z "$before" ]; then
         _error "Xray 正在运行但无法确认进程身份, 拒绝重启(无法验证旧进程已退出)"
         return 1
     fi
-    # restart 的返回码不作为判据(OpenRC 在过渡态可能非 0): 随后统一用 status 决定是否补 start。
-    _manage_xray restart 2>/dev/null || :
-    if [ "$(_manage_xray status 2>/dev/null)" != "running" ]; then
-        _manage_xray start 2>/dev/null
+    if [ "${INIT_SYSTEM:-}" = openrc ]; then
+        # restart 已包含启动。异步 exec 或退避时只等子进程, 不补 start。
+        _manage_xray restart || return 1
+        for i in 1 2 3 4 5 6 7 8; do
+            child=$(_xray_openrc_child_identity 2>/dev/null) && break
+            sleep 1
+        done
+        [ -n "$child" ] || { _error "OpenRC 未拉起 Xray 子进程"; return 1; }
+    else
+        _manage_xray restart 2>/dev/null || :
+        if [ "$(_manage_xray status 2>/dev/null)" != "running" ]; then
+            _manage_xray start 2>/dev/null
+        fi
     fi
     for i in 1 2 3 4 5 6 7 8; do
         sleep 1
         [ "$(_manage_xray status 2>/dev/null)" = "running" ] || return 1
     done
+    if [ -n "$child" ]; then
+        if [ "$(_xray_openrc_child_identity 2>/dev/null)" != "$child" ]; then
+            _error "Xray 在重启观察期间退出或被 OpenRC 重新拉起"
+            return 1
+        fi
+        rc-service xray status >/dev/null 2>&1 || { _error "OpenRC 未确认 Xray 服务运行"; return 1; }
+    fi
     # 重启后必须有可读身份; 重试几次避免瞬时读取失败, 仍失败则 fail-closed。
     for i in 1 2 3; do
         after=$(_xray_proc_identity 2>/dev/null) || after=""
