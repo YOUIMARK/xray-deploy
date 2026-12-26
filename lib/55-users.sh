@@ -15,8 +15,28 @@ _users_instance() {
     printf '%s:%s' "$(< /proc/sys/kernel/random/boot_id)" "$id"
 }
 
-# 后台和菜单都按服务器本地日期计算账期。更改重置日不赠送一次清零。
-_users_today() { date +%F; }
+# 时区只作用于本次日期读取，不修改服务器或调用者的 TZ。
+_USERS_DEFAULT_ZONE=Asia/Shanghai
+_users_zone() {
+    local zone=$1 file="/usr/share/zoneinfo/$1" magic
+    [ "${#zone}" -le 128 ] || return 1
+    case "$zone" in
+        UTC) printf UTC0; return ;;
+        Asia/Shanghai)
+            # 精简 Alpine 可能没有 tzdata。POSIX 时区的偏移符号与 UTC 偏移相反。
+            if [ ! -f "$file" ]; then printf CST-8; return; fi ;;
+    esac
+    # 拒绝任意路径和 POSIX 表达式，避免 date 将无效时区静默当成 UTC。
+    [[ $zone =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)+$ && -f $file ]] || return 1
+    IFS= read -r -N 4 magic < "$file" && [[ $magic == TZif ]] || return 1
+    printf '%s' "$zone"
+}
+
+_users_today() {
+    local zone
+    zone=$(_users_zone "$1") || { _error "账期时区不可用，请检查时区名称和 tzdata"; return 1; }
+    TZDIR=/usr/share/zoneinfo TZ="$zone" date +%F
+}
 _USERS_JQ='
     def uint: type == "number" and . >= 0 and . == floor and . <= 9007199254740991;
     def uuid: type == "string" and test("^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\\z");
@@ -28,14 +48,20 @@ _USERS_JQ='
     def active: .enabled and (.limit==0 or .up+.down < .limit);'
 _USERS_PERIOD='def period:
         ($date | split("-") | map(tonumber)) as $d |
-        if $d[2] >= .day then $date[:7]
+        $d[0] as $y | $d[1] as $m |
+        (if $m == 2 then
+           if ($y%400 == 0 or ($y%4 == 0 and $y%100 != 0)) then 29 else 28 end
+         elif ([4,6,9,11] | index($m)) != null then 30 else 31 end) as $last |
+        if $d[2] >= ([.day,$last] | min) then $date[:7]
         elif $d[1] == 1 then "\($d[0]-1)-12"
         else $date[:5] + (("0"+(($d[1]-1)|tostring))[-2:]) end;'
 
 _users_read() {
-    jq -ces "$_USERS_JQ"'
-      select(length == 1) | .[0] | . as $s |
-      select(.version == 1 and (.day | uint and . >= 1 and . <= 28)
+    jq -ces --arg default_zone "$_USERS_DEFAULT_ZONE" "$_USERS_JQ"'
+      select(length == 1) | .[0] |
+      if has("timezone") then . else .timezone=$default_zone end | . as $s |
+      select(.timezone | type=="string" and test("^[A-Za-z0-9_+/-]{1,128}\\z")) |
+      select(.version == 1 and (.day | uint and . >= 1 and . <= 31)
         and (.period | test("^[0-9]{4}-(0[1-9]|1[0-2])\\z")) and (.pending | type == "boolean")
         and ((has("instance")|not) or (.instance|type=="string" and length>0))
         and (.nodes | type == "object" and length > 0)
@@ -55,11 +81,12 @@ _users_read() {
 
 # 单次读取所有用户，不清零核心计数器。跨进程从零起算，同一进程倒退则拒绝记账。
 _users_sample() {
-    local before stats today
+    local before stats today zone
     before=$(_users_instance) || return 1
     stats=$(_users_api statsquery -pattern 'user>>>') || return 1
     [ "$before" = "$(_users_instance)" ] || return 1
-    today=$(_users_today) || return 1
+    zone=$(jq -er .timezone <<< "$1") || return 1
+    today=$(_users_today "$zone") || return 1
     printf '%s\n' "$1" "$stats" | jq -ces --arg gen "$before" --arg date "$today" "$_USERS_JQ$_USERS_PERIOD"'
       select(length == 2 and (.[1] | .=={} or (.stat|type=="array"))) |
       (.[1].stat // [] | map({key:.name, value:((.value // 0) | tonumber)}) | from_entries) as $raw |
@@ -88,11 +115,16 @@ _users_edit() {
     local book=$1 op=$2 a=${3:-} b=${4:-} c=${5:-} uuid="" email="" today
     case "$op" in
         add) email="u$(_gen_uuid)" || return 1; email="${email,,}@xd.invalid" ;;
-        grant|delete|toggle|revoke|limit|reset|day|sync) ;;
+        grant|delete|toggle|revoke|limit|reset|day|timezone|sync) ;;
         *) return 1 ;;
     esac
     if [[ $op == add || $op == grant ]]; then uuid=$(_gen_uuid) || return 1; fi
-    today=$(_users_today) || return 1
+    # 先按旧规则结算，再按新规则定位本期，保留已用流量。
+    case "$op" in
+        day) today=$(_users_today "$(jq -er .timezone <<< "$book")") || return 1 ;;
+        timezone) today=$(_users_today "$a") || return 1 ;;
+        *) today="" ;;
+    esac
     jq -ce --arg op "$op" --arg a "$a" --arg b "$b" --arg c "$c" --arg id "${uuid,,}" \
         --arg email "$email" --arg date "$today" "$_USERS_JQ$_USERS_PERIOD"'
       def bytes: select(test("^[0-9]{1,16}$")) | tonumber | select(. <= 9007199254740991);
@@ -100,8 +132,9 @@ _users_edit() {
       grants as $before |
       if $op=="sync" then .pending=true
       elif $op=="day" then
-        .day=($a|bytes|select(. >= 1 and . <= 28)) |
+        .day=($a|bytes|select(. >= 1 and . <= 31)) |
         .period=period
+      elif $op=="timezone" then .timezone=$a | .period=period
       elif $op=="add" then
         select(.nodes[$c] and (.users[$email]|not)
           and ($a | length>0 and length<=64 and (test("[[:cntrl:]]")|not))
@@ -335,8 +368,10 @@ _users_topology() {
     conf=$(_config_merged) || return 1
     if [[ $op == enable ]]; then
         [[ ! -e $file && ! -L $file ]] || return 1
-        book=$(jq -ce --arg date "$(_users_today)" '
-          {version:1,day:1,period:$date[:7],pending:true,hadStats:has("stats"),hadPolicy:has("policy"),
+        local today
+        today=$(_users_today "$_USERS_DEFAULT_ZONE") || return 1
+        book=$(jq -ce --arg date "$today" --arg zone "$_USERS_DEFAULT_ZONE" '
+          {version:1,day:1,timezone:$zone,period:$date[:7],pending:true,hadStats:has("stats"),hadPolicy:has("policy"),
            hadLevels:(.policy|.!=null and has("levels")),nodes:{},
            users:{"owner@xd.invalid":{name:"本人",limit:0,enabled:true,up:0,down:0,ids:{}}}}' <<< "$conf") || return 1
     fi
@@ -378,7 +413,7 @@ _users_topology() {
 }
 
 _users_locked() {
-    local op=$1 old book
+    local op=$1 old book source_book
     _txn_allow_config_write || return 1
     if [[ $op == enable ]]; then
         [[ $INIT_SYSTEM == systemd || $INIT_SYSTEM == openrc ]] || { _error "用户管理需要 systemd 或 OpenRC"; return 1; }
@@ -388,7 +423,12 @@ _users_locked() {
     fi
     old=$(_users_read) || return 1
     if [[ $op == sync ]]; then _users_service_enable || return 1; fi
-    if ! book=$(_users_sample "$old"); then
+    source_book=$old
+    # 如果系统卸载了原时区数据，允许通过菜单修复。保留用量和游标，仍须成功采样。
+    if [[ $op == timezone ]] && ! _users_zone "$(jq -er .timezone <<< "$old")" >/dev/null; then
+        source_book=$(_users_edit "$old" "$@") || return 1
+    fi
+    if ! book=$(_users_sample "$source_book"); then
         # 统计与授权是独立 API。读数异常不能阻止已落盘的撤权，也不能推进游标。
         if [[ $op == disable ]]; then
             book=$old

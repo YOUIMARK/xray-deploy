@@ -28,7 +28,12 @@ version=26.12.22
 test_date=2026-12-29
 gen=first
 _deploy_lock_root() { echo "$tmp/locks"; }
-_users_today() { echo "$test_date"; }
+# 只控制时钟，时区解析和日期换算仍走生产代码。
+date() {
+    if [[ $1 != +%F ]]; then command date "$@"
+    elif [[ -n ${test_epoch:-} ]]; then command date -d "@$test_epoch" +%F
+    else echo "$test_date"; fi
+}
 _users_instance() { echo "$gen"; }
 _xray_current_version() { echo "$version"; }
 _users_service_enable() { touch "$tmp/service"; }
@@ -56,6 +61,40 @@ _users_api() {
 }
 deny() { if "$@" >/dev/null 2>&1; then echo "应拒绝 $1 ${2:-}" >&2; exit 1; fi; }
 check() { jq -e "$1" "${2:-$file}" >/dev/null || { echo "断言失败 $1" >&2; exit 1; }; }
+(
+    export TZ=UTC0
+    test_epoch=1798646399
+    [[ $(_users_today Asia/Shanghai) == 2026-12-30 ]]
+    test_epoch=1798646400
+    [[ $(_users_today Asia/Shanghai) == 2026-12-31 && $(_users_today UTC) == 2026-12-30 ]]
+    [[ $TZ == UTC0 ]]
+    deny _users_today '../etc/localtime'
+    deny _users_today Asia/Unknown
+    deny _users_today 'UTC+8'
+    if [[ -f /usr/share/zoneinfo/Europe/London ]]; then
+        test_epoch=1782862200  # 2026-06-30 23:30 UTC，伦敦已进入次日
+        [[ $(_users_today Europe/London) == 2026-07-01 && $(_users_today UTC) == 2026-06-30 ]]
+    fi
+)
+period_is() {
+    jq -ne --arg date "$1" --argjson day "$2" --arg expected "$3" \
+        "$_USERS_PERIOD"'{day:$day} | period == $expected' >/dev/null ||
+        { echo "账期错误 $1 重置日 $2 预期 $3" >&2; exit 1; }
+}
+for day in 29 30 31; do
+    period_is 2027-02-27 "$day" 2027-01
+    period_is 2027-02-28 "$day" 2027-02
+    period_is 2028-02-28 "$day" 2028-01
+    period_is 2028-02-29 "$day" 2028-02
+    period_is "2028-03-$((day-1))" "$day" 2028-02
+    period_is "2028-03-$day" "$day" 2028-03
+done
+period_is 2100-02-28 31 2100-02
+period_is 2000-02-28 31 2000-01
+period_is 2027-01-30 31 2026-12
+for month in 04 06 09 11; do
+    period_is "2027-$month-30" 31 "2027-$month"
+done
 sample() {
     jq -n --arg m "$guest" --arg up "$1" --arg down "$2" '
         {stat:[{name:("user>>>"+$m+">>>traffic>>>uplink"),value:$up},
@@ -83,6 +122,16 @@ deny _users_change enable "$one"
 [[ ! -e $file && ! -e $tmp/service ]]
 [[ $(jq -Sc . <<< "$orig") == "$(_config_jq -Sc .)" ]]
 _users_change enable "$one"
+check '.timezone=="Asia/Shanghai" and .day==1'
+(
+    # 老账本缺少时区时按北京时间读取，不能接受越界的重置日。
+    jq 'del(.timezone)' "$file" > "$tmp/legacy"
+    STATE_DIR=$tmp
+    cp "$tmp/legacy" "$tmp/users.json"
+    _users_read | jq -e '.timezone=="Asia/Shanghai"' >/dev/null
+    jq '.day=32' "$tmp/legacy" > "$tmp/users.json"
+    deny _users_read
+)
 (
     clear() { :; }
     _press_any_key() { :; }
@@ -129,6 +178,52 @@ bad=$(jq -c '.inbounds[0].settings.clients += [{email:"manual@xd.invalid", level
 deny _users_plan "$(_users_read)" "$bad"
 sample 30 60
 _users_change tick
+(
+    # 复制账本隔离菜单场景，不改变后续回滚测试的时间线。
+    STATE_DIR=$tmp/calendar
+    mkdir "$STATE_DIR"
+    cp "$file" "$STATE_DIR/users.json"
+    file=$STATE_DIR/users.json
+    clear() { :; }
+    _press_any_key() { :; }
+    _users_watch_status() { echo ok; }
+    deny _users_change day 0
+    deny _users_change day 32
+    deny _users_change timezone Invalid/Zone
+    _users_menu <<< $'D\n31\nT\nUTC\n0\n' >/dev/null 2>&1
+    check '.day==31 and .timezone=="UTC" and .period=="2026-11" and ([.users[]|.up+.down]|add)==90'
+    _users_ui_summary | grep -q '31 日 00:00 重置（UTC）'
+    test_epoch=1798646400
+    _users_change tick
+    check '.period=="2026-11"'
+    _users_change timezone Asia/Shanghai
+    _users_change tick
+    check '.period=="2026-12" and ([.users[]|.up+.down]|add)==90'
+    unset test_epoch
+    test_date=2027-02-27
+    _users_change tick
+    check '.period=="2027-01"'
+    sample 31 62
+    _users_change tick
+    check '([.users[]|.up+.down]|add)==3'
+    test_date=2027-02-28
+    _users_change tick
+    check '.period=="2027-02" and .day==31 and all(.users[];.up+.down==0)'
+    sample 32 63
+    _users_change tick
+    test_date=2027-03-30
+    _users_change tick
+    check '.period=="2027-02" and ([.users[]|.up+.down]|add)==2'
+    test_date=2027-03-31
+    _users_change tick
+    check '.period=="2027-03" and all(.users[];.up+.down==0)'
+    jq '.timezone="Removed/Zone"' "$file" > "$tmp/changed"
+    mv "$tmp/changed" "$file"
+    deny _users_change tick
+    _users_change timezone UTC
+    check '.timezone=="UTC"'
+)
+sample 30 60
 inode=$(stat -c %i "$file")
 _users_change tick
 [[ $(stat -c %i "$file") == "$inode" ]]

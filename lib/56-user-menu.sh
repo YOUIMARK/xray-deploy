@@ -39,7 +39,7 @@ _users_ui_summary() {
             ((. / 1000000000 | floor | tostring) + "." +
              ((. % 1000000000 + 1000000000 | tostring)[1:])) | sub("\\.0+$|0+$"; "");
         if $email == "" then
-            "  账期 \(.period)  |  每月 \(.day) 日重置  |  托管 \(.nodes | length) 个节点" +
+            "  账期 \(.period)  |  每月 \(.day) 日 00:00 重置（\(.timezone)）  |  托管 \(.nodes | length) 个节点" +
             (if .pending then "  |  待同步，请按 S 重试" else "" end)
           else empty end,
           (.users | to_entries[] | select($email == "" or .key == $email)
@@ -176,7 +176,7 @@ _users_ui_person() {
 }
 
 _users_menu() {
-    local rows key label choice idx name bytes id day
+    local rows key label choice idx name bytes id day zone
     local -a emails
     while true; do
         clear
@@ -207,7 +207,7 @@ _users_menu() {
         _menu_row A "添加用户" D "修改重置日"
         _menu_row M "托管节点" R "退出托管"
         _menu_row S "重试同步" X "关闭用户管理"
-        _menu_row 0 "返回"
+        _menu_row T "修改账期时区" 0 "返回"
         read -rp "  输入用户编号或操作字母: " choice || return 0
         case "${choice:-0}" in
             0) return 0 ;;
@@ -216,12 +216,21 @@ _users_menu() {
                 [ -n "$name" ] || continue
                 bytes=$(_users_ui_limit) && id=$(_users_ui_pick add) && _users_ui_apply add "$name" "$bytes" "$id" ;;
             d|D)
-                read -rp "  每月重置日 (1-28，回车取消): " day || return 0
+                read -rp "  每月重置日 (1-31，短月取月末，回车取消): " day || return 0
                 [ -n "$day" ] || continue
-                if [[ "$day" =~ ^([1-9]|1[0-9]|2[0-8])$ ]]; then
+                if [[ "$day" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
                     _users_ui_apply day "$day"
                 else
-                    _warn "请输入 1 到 28 的整数"
+                    _warn "请输入 1 到 31 的整数"
+                fi ;;
+            t|T)
+                echo "  仅影响流量重置，不改系统时区，不清零当前用量。"
+                read -rp "  账期时区 (如 Asia/Shanghai、UTC、Europe/London，回车取消): " zone || return 0
+                [ -n "$zone" ] || continue
+                if _users_zone "$zone" >/dev/null; then
+                    _users_ui_apply timezone "$zone"
+                else
+                    _warn "时区不可用，请检查名称或安装 tzdata"
                 fi ;;
             m|M) _users_ui_hosting manage ;;
             r|R) _users_ui_hosting release ;;
