@@ -39,6 +39,8 @@ _deploy_lock_root() {
     printf '%s' "/var/lock/xray-deploy"
 }
 
+# 菜单重置和后台配置写入共用同一事务闸门。
+_reset_journal_path() { printf '%s' "$DEPLOY_DIR/.reset-journal.json"; }
 
 export CMD_NAME="xd"                            # 快捷命令名(用户确认)
 
@@ -957,29 +959,19 @@ _gen_rand_path() {
 # 进程归属 helper: 判活绑定 service 进程树, 避免别的同名安装掩盖启动失败。
 # ---------------------------------------------------------------------------
 
-# 读取指定 pid 的父 pid。comm 字段可能含空格与括号, 故从最后一个 ') ' 之后取字段。
-_proc_ppid() {
-    local pid="$1" line
+# /proc/<pid>/stat 的进程名可能含空格和括号，从最后一个 ') ' 之后按原字段号取值。
+_proc_stat_field() {
+    local pid=$1 index=$(($2 - 3)) line
+    local -a fields
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
-    line="${line##*') '}"
-    # shellcheck disable=SC2086
-    set -- $line
-    [ -n "${2:-}" ] || return 1
-    printf '%s' "$2"
+    { line=$(< "/proc/$pid/stat"); } 2>/dev/null || return 1
+    IFS=' ' read -ra fields <<< "${line##*') '}"
+    [[ ${fields[index]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "${fields[index]}"
 }
 
-# 读取进程启动时间(/proc stat 第 22 字段), 用于识别延迟信号期间的 PID 复用。
-_proc_starttime() {
-    local pid="${1:-}" line
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
-    line="${line##*') '}"
-    local -a fields
-    read -ra fields <<< "$line"
-    [ "${#fields[@]}" -ge 20 ] || return 1
-    printf '%s' "${fields[19]}"
-}
+_proc_ppid()      { _proc_stat_field "${1:-}" 4; }
+_proc_starttime() { _proc_stat_field "${1:-}" 22; }
 
 # <pid> 仍是启动时间为 <starttime> 的同一进程化身时返回 0。
 _xd_pid_unchanged() {

@@ -625,7 +625,6 @@ _with_core_lock() {
         _error "部署目录路径无效, 无法建立核心锁: $DEPLOY_DIR"
         return 1
     fi
-    lockf="$(_deploy_lock_root)/core.lock"
     # 已是持锁状态(嵌套调用) ⇒ 直接跑, 不再重复加锁。
     # 嵌套判定必须在 `$DEPLOY_DIR` 存在性检查**之前**: 卸载主体(持锁中)会 `rm -rf "$DEPLOY_DIR"`,
     # 之后的嵌套调用(收尾/提示)在外层事务锁保护下, 不该因目录已被删除而报错。
@@ -633,6 +632,7 @@ _with_core_lock() {
         "$@"
         return $?
     fi
+    lockf="$(_deploy_lock_root)/core.lock"
     if ! mkdir -p "$(dirname "$lockf")" 2>/dev/null; then
         _error "无法创建核心锁目录 $(dirname "$lockf"), 放弃本次操作"
         return 1
@@ -987,7 +987,7 @@ _core_txn_pending_probe() {   # 仅由 _with_core_lock 在锁内调用: 0=无阻
 }
 
 _txn_allow_config_write() {
-    # 1) reset 账本(90-menu 定义); 缺 helper 的混装版本不得继续写配置。
+    # 1) reset 账本；缺 helper 的混装版本不得继续写配置。
     if ! declare -F _reset_journal_path >/dev/null 2>&1; then
         _error "缺少 reset 账本助手 _reset_journal_path; 已拒绝本次配置写入(fail-closed)"
         return 1
@@ -2653,14 +2653,23 @@ _xray_openrc_supervising() {
 
 _xray_openrc_child_identity() {
     # 只认当前守护进程直接拉起的 Xray, 防止把跨 respawn 存活的父进程误当成核心。
-    local parent born p comm pid st found=""
+    local parent born p comm pid st children found=""
+    local -a candidates
     parent=$(_xd_pidfile_pid /run/xray.pid) || return 1
     born=$(_proc_starttime "$parent") || return 1
     _xray_openrc_supervising "$parent" || return 1
-    for p in /proc/[0-9]*; do
+    # 单线程 supervisor 可直接列出子进程。内核未提供 children 时沿用全表检查。
+    local tasks=(/proc/"$parent"/task/[0-9]*)
+    if [[ ${#tasks[@]} == 1 ]] && { children=$(< "/proc/$parent/task/$parent/children"); } 2>/dev/null; then
+        IFS=' ' read -ra candidates <<< "$children"
+    else
+        candidates=(/proc/[0-9]*)
+    fi
+    for p in "${candidates[@]}"; do
+        pid=${p##*/}
+        p=/proc/$pid
         read -r comm 2>/dev/null < "$p/comm" || continue
         [ "$comm" = xray ] || continue
-        pid=${p##*/}
         st=$(_proc_starttime "$pid") || continue
         [ "$(_proc_ppid "$pid")" = "$parent" ] || continue
         _proc_exe_is_strict "$pid" "$XRAY_BIN" || continue

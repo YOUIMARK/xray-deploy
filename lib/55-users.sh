@@ -79,6 +79,15 @@ _users_read() {
     ' "$STATE_DIR/users.json" || { _error "共享用户账本无效，已停止操作"; return 1; }
 }
 
+# StatsService 返回顺序不固定，按名称匹配；未建立的计数器视为零。
+_USERS_COUNTERS='
+    def counters:
+      select(length==2) | .[1] | select(.=={} or (.stat|type=="array")) |
+      reduce .stat[]? as $s ({};
+        if ($s.name|type)!="string" or has($s.name) then error("用户计数器名称无效或重复")
+        else .[$s.name]=($s | if has("value") then (.value|tonumber) else 0 end) end);
+    def bytes($m;$k): .["user>>>"+$m+">>>traffic>>>"+$k+"link"] // 0;'
+
 # 单次读取所有用户，不清零核心计数器。跨进程从零起算，同一进程倒退则拒绝记账。
 _users_sample() {
     local before stats today zone
@@ -87,9 +96,8 @@ _users_sample() {
     [ "$before" = "$(_users_instance)" ] || return 1
     zone=$(jq -er .timezone <<< "$1") || return 1
     today=$(_users_today "$zone") || return 1
-    printf '%s\n' "$1" "$stats" | jq -ces --arg gen "$before" --arg date "$today" "$_USERS_JQ$_USERS_PERIOD"'
-      select(length == 2 and (.[1] | .=={} or (.stat|type=="array"))) |
-      (.[1].stat // [] | map({key:.name, value:((.value // 0) | tonumber)}) | from_entries) as $raw |
+    printf '%s\n' "$1" "$stats" | jq -ces --arg gen "$before" --arg date "$today" "$_USERS_JQ$_USERS_PERIOD$_USERS_COUNTERS"'
+      counters as $raw |
       .[0] | (.instance == $gen) as $same |
       period as $p | ($p > .period) as $reset |
       if $reset then .period=$p else . end |
@@ -98,7 +106,7 @@ _users_sample() {
         (.users[$m] | active) as $was |
         .users[$m] |= (
           reduce ["up","down"][] as $k (.;
-            ($raw["user>>>"+$m+">>>traffic>>>"+$k+"link"] // 0) as $cur |
+            ($raw|bytes($m;$k)) as $cur |
             (if $same then .last[$k] // 0 else 0 end) as $prev |
             if ($cur|uint|not) or $cur < $prev then error("用户计数器无效、回退或缺失") else
               .[$k]=(if $reset and $same then 0 elif $reset then $cur else .[$k]+($cur-$prev) end) |
@@ -458,19 +466,49 @@ _users_change() {
     _with_config_lock _with_config_write_barrier _users_locked "$@"
 }
 
+# 只读探测，不用锁外读数记账。任一计数变化、待同步或查询失败均走原持锁路径。
+_users_idle() {
+    local stats id
+    stats=$(_users_api statsquery -pattern 'user>>>') || return 1
+    id=$(jq -ers "$_USERS_COUNTERS"'
+      counters as $raw | .[0] |
+      select(.pending==false and all(.users|to_entries[];
+        .key as $m | .value.last.up==($raw|bytes($m;"up")) and .value.last.down==($raw|bytes($m;"down")))) |
+      .instance
+    ' "$STATE_DIR/users.json" - <<< "$stats") || return 1
+    # socket 可能在 stat 和查询之间重建，新进程读数恰好相等也要从零结算。
+    [[ $id == "$(< /proc/sys/kernel/random/boot_id):"* ]] || return 1
+    id=${id#*:}
+    _xd_pid_unchanged "${id%:*}" "${id#*:}"
+}
+
 _users_watch() {
-    local delay entry
+    local delay=5 entry stamp last_stamp="" now file="$STATE_DIR/users.json"
     entry=$(stat -c '%d:%i:%z' "$SELF_PATH") || return 1
-    while [ -f "$STATE_DIR/users.json" ]; do
+    while [ -f "$file" ]; do
         # 安装器更新后重新走入口的发布锁，避免常驻进程一直运行旧版逻辑。
-        if [[ $(stat -c '%d:%i:%z' "$SELF_PATH") != "$entry" ]]; then
+        stamp=$(stat -c '%d:%i:%z' "$SELF_PATH" "$file" "$USERS_SOCKET" 2>/dev/null) || last_stamp=""
+        if [[ ${stamp%%$'\n'*} != "$entry" ]]; then
             exec "$SELF_PATH" users-watch
         fi
-        delay=5
-        if [ -S "$USERS_SOCKET" ]; then
-            if ! _users_change tick || jq -e '
-              any(.users[]; .enabled and .limit > .up+.down and .limit-.up-.down <= 1000000000)
-            ' "$STATE_DIR/users.json" >/dev/null; then delay=1; fi
+        if [ ! -S "$USERS_SOCKET" ]; then
+            last_stamp=""
+            sleep 5 || return 1
+            continue
+        fi
+        # 账本、核心 socket 或分钟变化均须完整检查，跨午夜也能在下一轮重置。
+        printf -v now '%(%s)T' -1
+        stamp+=":$((now / 60))"
+        if [[ $stamp == "$last_stamp" ]] && _users_idle; then
+            : # 维持上次的检查间隔，低余额用户即使空闲也每秒探测。
+        elif _users_change tick; then
+            last_stamp=$stamp
+            delay=5
+            if jq -e 'any(.users[]; .enabled and .limit > .up+.down and .limit-.up-.down <= 1000000000)' \
+                "$file" >/dev/null; then delay=1; fi
+        else
+            last_stamp=""
+            delay=1
         fi
         sleep "$delay" || return 1
     done

@@ -602,7 +602,6 @@ _reset_config() {
 # reset：prepared → committed → runtime_verified，仅第三阶段清理。
 # prepared 按事务快照回滚；committed 推进运行态不回滚。
 # 快照/目录先落盘再 prepared，rename/phase 严格定向落盘。
-_reset_journal_path() { printf '%s' "$DEPLOY_DIR/.reset-journal.json"; }
 _reset_snapshot_path() { printf '%s' "$DEPLOY_DIR/.reset-snapshot"; }
 
 # reset 落盘屏障: 定向 sync, 退路 sync -f; **不退裸 sync**(裸 sync 无法证明目标已落盘),

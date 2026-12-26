@@ -26,7 +26,7 @@ one=node.0000000000000001
 two=node.0000000000000002
 version=26.12.22
 test_date=2026-12-29
-gen=first
+gen="$(< /proc/sys/kernel/random/boot_id):$$:$(_proc_starttime "$$")"
 _deploy_lock_root() { echo "$tmp/locks"; }
 # 只控制时钟，时区解析和日期换算仍走生产代码。
 date() {
@@ -172,12 +172,38 @@ rm "$NODES_DIR/unrelated.json"
 (
     _users_api() { echo '{"error":"unavailable"}'; }
     deny _users_actual a
+    deny _users_idle
     deny _users_change tick
 )
 bad=$(jq -c '.inbounds[0].settings.clients += [{email:"manual@xd.invalid", level:65534}]' "$CONFIG_DIR/07_inbounds.json")
 deny _users_plan "$(_users_read)" "$bad"
 sample 30 60
+deny _users_idle
 _users_change tick
+_users_idle
+(
+    # 同一批计数器反序返回时仍应空闲；单方向变化、回退和核心重启后的空表必须结算。
+    _users_api() { jq '.stat |= reverse' "$tmp/stats"; }
+    _users_idle
+    _users_api() { echo '{}'; }
+    deny _users_idle
+    # 同名计数器不能被最后一条记录静默覆盖。
+    _users_api() { jq '.stat = [.stat[0]+{value:"300"},.stat[]]' "$tmp/stats"; }
+    deny _users_idle
+    deny _users_change tick
+    check '([.users[]|.up+.down]|add)==90'
+)
+(
+    # PID 相同、启动时间不同，即使新进程恰好也用了 90 字节，仍须完整入账一次。
+    STATE_DIR=$tmp/restarted
+    mkdir "$STATE_DIR"
+    jq --arg old "${gen%:*}:0" '.instance=$old | .users[].limit=1000' "$file" > "$STATE_DIR/users.json"
+    deny _users_idle
+    _users_change tick
+    _users_idle
+    _users_change tick
+    check '([.users[]|.up+.down]|add)==180' "$STATE_DIR/users.json"
+)
 (
     # 复制账本隔离菜单场景，不改变后续回滚测试的时间线。
     STATE_DIR=$tmp/calendar
@@ -228,12 +254,14 @@ inode=$(stat -c %i "$file")
 _users_change tick
 [[ $(stat -c %i "$file") == "$inode" ]]
 sample 29 80
+deny _users_idle
 deny _users_change tick
 [[ $(stat -c %i "$file") == "$inode" ]]
 sample 30 70
 touch "$tmp/drop"
 deny _users_change tick
 check '.pending'
+deny _users_idle
 check '(.a|length)==1 and (.b|length)==2' "$tmp/live"
 rm "$tmp/drop"
 # 统计倒退时仍重试已入账的撤权，不改游标。

@@ -55,11 +55,17 @@ _bootstrap_check_install() {
     done
 }
 
+# 后台计量和启动校准只加载运行所需的模块，菜单仍加载完整清单。
+_users_modules="00-common 10-system 20-xray-core 55-users 57-user-service"
+if [[ $# == 1 && $1 == users-watch ]]; then
+    LIB_MODULES=$_users_modules
+fi
+
 # 核心重启可能已持有配置锁，同时另一个会话正持安装锁等待配置锁。
 # 启动钩子只读账本并原子校准名单，不再进入安装/配置/核心锁或依赖安装流程。
 if [[ $# == 1 && ( $1 == users-prepare || $1 == users-run ) ]]; then
     _bootstrap_check_install
-    for _m in 00-common 10-system 20-xray-core 55-users 57-user-service; do
+    for _m in $_users_modules; do
         . "$LIB_DIR/$_m.sh" || exit 1
     done
     _bootstrap_check_install
