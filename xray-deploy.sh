@@ -195,6 +195,17 @@ main() {
         _users_watch
         exit $?
     fi
+    # 启动阶段不安装依赖、不拉取网络资源，沿用菜单的配置锁与事务检查。
+    if [ "${1:-}" = hy2-restore ]; then
+        if [ "$#" -ne 1 ] && ! [[ $# == 2 && $2 == --boot ]]; then
+            _error "用法: xd hy2-restore [--boot]"
+            exit 2
+        fi
+        # shellcheck disable=SC2034
+        INIT_SYSTEM=$(_detect_init_system)
+        _with_config_lock _with_config_write_barrier _hy2_restore_locked "${2:-manual}"
+        exit $?
+    fi
     # 子命令: geo-update(cron 调用)
     if [ "${1:-}" = "geo-update" ]; then
         [ "$#" -eq 1 ] || { _error "geo-update 不接受额外参数: $*"; exit 2; }
@@ -212,7 +223,7 @@ main() {
     # 未知子命令拒绝，不落入需要终端的菜单。
     if [ "$#" -gt 0 ]; then
         _error "未知参数: $*"
-        echo "       用法: xd [geo-update|timed-restart]  (无参数进入菜单)"
+        echo "       用法: xd [geo-update|timed-restart|hy2-restore]  (无参数进入菜单)"
         exit 2
     fi
 

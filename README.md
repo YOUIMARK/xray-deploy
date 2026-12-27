@@ -8,6 +8,12 @@ bash <(wget -qO- https://raw.githubusercontent.com/YOUIMARK/xray-deploy/main/ins
 
 **快捷命令:`xd`**(安装后输入 `xd` 唤出主菜单)
 
+## Hysteria2 端口跳跃
+
+启用端口跳跃后，脚本会在 systemd 或 OpenRC 上启用 `xray-deploy-hy2` 开机服务。服务根据节点的 `hop_ranges` 和实际 Xray 入站补齐缺少的 UDP 转发。安装器更新已有节点时会迁移旧规则，只清理旧快照中带本项目标记的跳跃条目，保留 Docker 和其他服务的规则。
+
+如果端口跳跃状态页提示缺少规则或开机服务，执行 `xd hy2-restore` 重新核验并补齐。可以重复执行，无需重启 Xray。没有 systemd 或 OpenRC 的环境需要自行在启动时执行此命令。
+
 ## 共享流量与用户管理
 
 默认关闭。使用 Xray 26.12.22 及以上版本和 systemd 或 OpenRC 时，可在 `xd → 20 用户管理` 中逐个托管脚本创建的单用户 VLESS Reality 节点（TCP Vision、XHTTP）。开启、调整托管范围和关闭会重启 Xray，其他连接会短暂中断。

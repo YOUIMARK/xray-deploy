@@ -729,6 +729,18 @@ fi
 # 两分支均在锁内清理无保护的中断备份，见 _install_cleanup_stale。
 _install_cleanup_stale
 
+# 旧版只落盘 iptables 快照。先释放安装锁，再由新入口校验已有节点并启用恢复服务。
+_install_upgrade_hops() {
+    _install_lock_release
+    if [ -d "$DEPLOY_DIR/nodes" ] && grep -q '"hop_ranges"' "$DEPLOY_DIR"/nodes/*.json 2>/dev/null; then
+        "$INSTALL_BIN" hy2-restore || {
+            echo "[警告] 脚本已安装，端口跳跃迁移失败，请检查后执行 xd hy2-restore" >&2
+            return 1
+        }
+    fi
+    return 0
+}
+
 # 更新模式：强制远程下载全部文件。
 if [ "$IS_UPDATE" -eq 1 ]; then
     echo "[信息] 正在更新 xray-deploy..."
@@ -741,6 +753,7 @@ if [ "$IS_UPDATE" -eq 1 ]; then
         fi
         # 顶层作用域没有 local: 这里只能直接赋值。
         inst_ver=$(cat "$DEPLOY_DIR/VERSION" 2>/dev/null || echo "?")
+        _install_upgrade_hops || exit 1
         echo "[成功] 更新完成 (版本 ${inst_ver})"
     else
         echo "[警告] 更新未完成, 请查看上方错误"
@@ -837,6 +850,7 @@ if [ ! -e /usr/local/bin/xray ] || [ "$(readlink -f /usr/local/bin/xray 2>/dev/n
         echo "[警告] 创建 /usr/local/bin/xray 符号链接失败(不影响本部署, 可稍后手动补)"
 fi
 
+_install_upgrade_hops || exit 1
 echo "[成功] xray-deploy 安装完成"
 echo "[信息] 输入 ${CMD_NAME} 唤出主菜单"
 

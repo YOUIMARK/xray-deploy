@@ -3073,9 +3073,16 @@ _uninstall_xray_locked() {
         return 1
     fi
     if [ "$mode" = all ]; then
+        # 清理启动入口后再拆除转发，避免重启重新装入已删除的节点。
+        if declare -F _hy2_boot_remove >/dev/null && ! _hy2_boot_remove; then
+            _error "端口跳跃开机恢复服务清理失败，已保留部署目录"
+            _manage_xray start >/dev/null 2>&1 || _error "恢复 Xray 启动失败，请手动启动"
+            return 1
+        fi
         # 整站卸载时先清跳跃规则, 失败则保留管理入口。
         if ! _hy2_cleanup_all_hops; then
             _error "端口跳跃规则清理失败, 已中止卸载(部署目录与节点元数据保留), 请处理后重试"
+            _manage_xray start >/dev/null 2>&1 || _error "恢复 Xray 启动失败，请手动启动"
             return 1
         fi
     fi

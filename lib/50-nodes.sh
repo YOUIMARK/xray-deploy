@@ -383,30 +383,12 @@ _hy2_masq_apply() {
 # 端口跳跃 DNAT: 只写本节点规则; 删除节点必须同时清理 runtime 与持久化状态。
 # ---------------------------------------------------------------------------
 
-# 确保 iptables 已安装(Debian 同时装 iptables-persistent 做开机恢复)
+# 仅安装操作 NAT 所需的命令。开机恢复由专属服务负责。
 _ensure_iptables() {
-    if command -v iptables >/dev/null 2>&1; then
-        return 0
-    fi
+    command -v iptables >/dev/null 2>&1 && return 0
     _info "iptables 未安装, 正在安装..."
-    local fam
-    fam=$(_detect_os_family)
-    case "$fam" in
-        debian)
-            _pkg_install iptables || return 1
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq >/dev/null 2>&1
-            apt-get install -y -qq --no-install-recommends iptables-persistent >/dev/null 2>&1 || true
-            ;;
-        *)
-            _pkg_install iptables || return 1
-            ;;
-    esac
-    if ! command -v iptables >/dev/null 2>&1; then
-        _error "iptables 安装失败, 请手动安装"
-        return 1
-    fi
-    _success "iptables 已安装"
+    _pkg_install iptables || return 1
+    command -v iptables >/dev/null 2>&1 || { _error "iptables 安装失败"; return 1; }
 }
 
 # 解析端口范围字符串 → "start:end start:end ..."
@@ -628,14 +610,16 @@ _hy2_no_hop_rules_persisted() {
 # 只删持久化文件里的 hop 条目, 不按 runtime 整表覆盖; 读不到或写入失败返回 1。
 _hy2_purge_persisted_hop_rules() {
     local f tmp persist_files grc rc=0
+    local marker='^-A PREROUTING .* --comment "?xray-deploy-hy2-hop"?( |$)'
     persist_files=$(_hy2_iptables_persist_files) || return 1
     while IFS= read -r f; do
         [ -f "$f" ] || continue
-        grep -q "xray-deploy-hy2-hop" "$f" 2>/dev/null; grc=$?
+        grep -Eq "$marker" "$f" 2>/dev/null; grc=$?
         [ "$grc" -eq 1 ] && continue
         [ "$grc" -eq 0 ] || { rc=1; continue; }
-        tmp="${f}.tmp.$$"
-        grep -v "xray-deploy-hy2-hop" "$f" > "$tmp" 2>/dev/null; grc=$?
+        [ ! -L "$f" ] || { rc=1; continue; }
+        tmp=$(mktemp "$f.XXXXXX") || { rc=1; continue; }
+        grep -Ev "$marker" "$f" > "$tmp" 2>/dev/null; grc=$?
         if [ "$grc" -le 1 ] && mv -f "$tmp" "$f" 2>/dev/null; then
             continue
         fi
@@ -871,76 +855,201 @@ _hy2_remove_hop_rules() {
     return "$remain_any"
 }
 
-# IPv4 save 是权威提交；失败返回1，IPv6 按可观察能力处理。
-# v4 规则原子持久化; 目录创建失败计入返回码, 但仍尝试写入。
-_hy2_persist_v4_rules() {
-    local ipt_dir="$1" ok=0 tmp
-    mkdir -p "$ipt_dir" 2>/dev/null || ok=1
-    tmp="$ipt_dir/rules.v4.tmp.$$"
-    if iptables-save > "$tmp" 2>/dev/null; then
-        mv -f "$tmp" "$ipt_dir/rules.v4" 2>/dev/null || { rm -f "$tmp"; ok=1; }
-    else
-        rm -f "$tmp"; ok=1
-    fi
-    return "$ok"
+# 开机只从已提交的节点元数据补建本项目的 DNAT，不回放系统或 Docker 的整表。
+_hy2_boot_path() {
+    case "${INIT_SYSTEM:-}" in
+        systemd) echo /etc/systemd/system/xray-deploy-hy2.service ;;
+        openrc)  echo /etc/init.d/xray-deploy-hy2 ;;
+        *) return 1 ;;
+    esac
 }
 
-# v6 规则 best-effort 持久化, 失败只告警; 完全无 IPv6 时静默跳过。
-# ensure_dir=1 时自行创建目录(alpine 缺 init.d ip6tables 的回退路径)。
-_hy2_persist_v6_rules() {
-    local ipt_dir="$1" ensure_dir="${2:-0}" tmp
-    if ! command -v ip6tables-save >/dev/null 2>&1; then
-        # 有 ip6tables 但缺 save 才是异常(规则写不进持久化), 需点名便于排查卸载阻塞
-        command -v ip6tables >/dev/null 2>&1 && _warn "ip6tables-save 不可用, IPv6 跳跃规则未持久化(重启后会丢失)"
+_hy2_boot_content() {
+    case "$INIT_SYSTEM" in
+        systemd) cat <<'UNIT'
+# xray-deploy managed hy2
+[Unit]
+Description=Restore xray-deploy Hysteria2 UDP port forwarding
+After=network.target netfilter-persistent.service nftables.service firewalld.service ufw.service docker.service
+ConditionPathExists=/opt/xray-deploy/bin/xray
+
+[Service]
+Type=oneshot
+ExecStart=/opt/xray-deploy/xray-deploy.sh hy2-restore --boot
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+            ;;
+        openrc) cat <<'INIT'
+#!/sbin/openrc-run
+# xray-deploy managed hy2
+description="Restore xray-deploy Hysteria2 UDP port forwarding"
+depend() {
+    need localmount
+    after net iptables ip6tables nftables docker
+}
+start() {
+    [ -x /opt/xray-deploy/bin/xray ] || return 0
+    /opt/xray-deploy/xray-deploy.sh hy2-restore --boot
+}
+INIT
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_hy2_boot_ready() {
+    local file state
+    file=$(_hy2_boot_path) || return 1
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$DEPLOY_DIR/xray-deploy.sh" ] || return 1
+    [ "$(cat "$file")" = "$(_hy2_boot_content)" ] || return 1
+    case "$INIT_SYSTEM" in
+        systemd)
+            state=$(systemctl is-enabled xray-deploy-hy2.service 2>/dev/null) || return 1
+            [ "$state" = enabled ] ;;
+        openrc)
+            [ -x "$file" ] && rc-update show default 2>/dev/null | grep -Eq '^[[:space:]]*xray-deploy-hy2[[:space:]]+\|' ;;
+    esac
+}
+
+_hy2_boot_install() {
+    local file tmp mode=644
+    if [ "${INIT_SYSTEM:-}" = direct ]; then
+        _warn "当前系统无 systemd/OpenRC, 请在启动时自行执行 xd hy2-restore"
         return 0
     fi
-    if [ "$ensure_dir" = 1 ]; then
-        mkdir -p "$ipt_dir" 2>/dev/null || _warn "无法创建 $ipt_dir, IPv6 规则持久化失败(best-effort)"
+    _hy2_boot_ready && return 0
+    file=$(_hy2_boot_path) || return 1
+    if [ -L "$file" ] || { [ -e "$file" ] && ! grep -qxF '# xray-deploy managed hy2' "$file"; }; then
+        _error "拒绝覆盖非本脚本的启动文件: $file"
+        return 1
     fi
-    tmp="$ipt_dir/rules.v6.tmp.$$"
-    if ip6tables-save > "$tmp" 2>/dev/null; then
-        mv -f "$tmp" "$ipt_dir/rules.v6" 2>/dev/null || { rm -f "$tmp"; _warn "IPv6 规则持久化失败(best-effort), 重启后 IPv6 跳跃规则可能丢失"; }
-    else
-        rm -f "$tmp"; _warn "IPv6 规则持久化失败(best-effort), 重启后 IPv6 跳跃规则可能丢失"
+    [ "$INIT_SYSTEM" != openrc ] || mode=755
+    tmp=$(mktemp "$file.XXXXXX") || return 1
+    if ! _hy2_boot_content > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"
+        return 1
     fi
+    # 持配置锁时不启动服务，避免恢复子进程等同一把锁。
+    case "$INIT_SYSTEM" in
+        systemd)
+            systemctl daemon-reload && systemctl enable xray-deploy-hy2.service >/dev/null || return 1 ;;
+        openrc) rc-update add xray-deploy-hy2 default >/dev/null || return 1 ;;
+    esac
+    _hy2_boot_ready
+}
+
+_hy2_boot_remove() {
+    local file
+    file=$(_hy2_boot_path) || return 0
+    [ -f "$file" ] && [ ! -L "$file" ] && grep -qxF '# xray-deploy managed hy2' "$file" || return 0
+    case "$INIT_SYSTEM" in
+        systemd)
+            systemctl disable xray-deploy-hy2.service >/dev/null &&
+                rm -f "$file" && systemctl daemon-reload ;;
+        openrc)
+            if rc-update show default | grep -Eq '^[[:space:]]*xray-deploy-hy2[[:space:]]+\|'; then
+                rc-update del xray-deploy-hy2 default || return 1
+            fi
+            rm -f "$file" ;;
+    esac
+}
+
+# 新版只随节点提交 hop_ranges。清除旧快照中的专属行，以免日后删除节点又被系统恢复。
+_hy2_persist_iptables() {
+    _hy2_purge_persisted_hop_rules
+}
+
+_hy2_check_hop_rules() {
+    local port="$1" cmd range
+    shift
+    for cmd in iptables ip6tables; do
+        if [ "$cmd" = ip6tables ]; then
+            command -v ip6tables >/dev/null 2>&1 || continue
+            ip6tables -t nat -S PREROUTING >/dev/null 2>&1 || {
+                _warn "IPv6 NAT 不可用，无法核验 IPv6 跳跃规则"
+                continue
+            }
+        fi
+        for range in "$@"; do
+            "$cmd" -t nat -C PREROUTING -p udp --dport "$range" -m comment \
+                --comment xray-deploy-hy2-hop -j DNAT --to-destination ":$port" 2>/dev/null || {
+                _warn "$cmd 跳跃规则缺失或无法核验: UDP $range → $port"
+                return 1
+            }
+        done
+    done
     return 0
 }
 
-_hy2_persist_iptables() {
-    # 需要持久化而无 iptables-save 必须失败；runtime 成功不等于事务完成。
-    if ! command -v iptables-save >/dev/null 2>&1; then
-        _error "iptables-save 不可用, 无法安全持久化端口跳跃规则(重启后规则会丢失)"
-        return 1
-    fi
-    local ok=0 fam ipt_dir="${HY2_IPTABLES_DIR:-/etc/iptables}" \
-        initd_dir="${HY2_INITD_DIR:-/etc/init.d}"
-    fam=$(_detect_os_family)
-    case "$fam" in
-        debian)
-            _hy2_persist_v4_rules "$ipt_dir" || ok=1
-            _hy2_persist_v6_rules "$ipt_dir"
-            ;;
-        alpine)
-            if [ -x "$initd_dir/iptables" ]; then
-                # init.d save 由服务脚本自行管理其持久化文件, 无法原子化, 仅检查返回
-                "$initd_dir/iptables" save >/dev/null 2>&1 || ok=1
-                # ip6 侧先确认 init.d 脚本存在; 不存在但 ip6tables-save 可用时
-                # 回退到直接原子写(与无 init.d 分支一致), 避免调用不存在的脚本 rc127 误报失败
-                if [ -x "$initd_dir/ip6tables" ]; then
-                    "$initd_dir/ip6tables" save >/dev/null 2>&1 || _warn "IPv6 规则持久化失败(best-effort), 重启后 IPv6 跳跃规则可能丢失"
-                else
-                    _hy2_persist_v6_rules "$ipt_dir" 1
-                fi
-            else
-                _hy2_persist_v4_rules "$ipt_dir" || ok=1
-                _hy2_persist_v6_rules "$ipt_dir"
+_hy2_restore_locked() {
+    local mode="$1" meta tag raw port parsed range created rc=0
+    local -a ports=() ranges=() args=() added=()
+    _txn_allow_config_write || return 1
+    # 先校验所有相关节点，再动防火墙。拒绝旧端口、孤立元数据和重叠范围。
+    for meta in "$NODES_DIR"/*.json; do
+        [ -f "$meta" ] || continue
+        raw=$(jq -r 'if .protocol == "hysteria2" and has("hop_ranges") then
+            .hop_ranges | if type == "string" and length > 0 then . else error("hop_ranges") end
+            else empty end' "$meta") || return 1
+        [ -n "$raw" ] || continue
+        tag=${meta##*/}; tag=${tag%.json}
+        port=$(jq -er --arg t "$tag" 'select(.tag == $t) | .port' "$meta") || return 1
+        if ! _validate_port "$port" || ! _config_jq -e --arg t "$tag" --argjson p "$port" \
+            '[.inbounds[]? | select(.tag == $t and .protocol == "hysteria" and .port == $p)] | length == 1' >/dev/null; then
+            _error "节点 $tag 与 Xray 入站不一致，停止恢复端口跳跃"
+            return 1
+        fi
+        [[ "$raw" =~ ^[0-9,-]+$ ]] || return 1
+        parsed=$(_parse_hop_ranges "$raw") || return 1
+        read -ra args <<< "$parsed"
+        for range in "${args[@]}"; do
+            if _range_hits_other_udp "${range%%:*}" "${range##*:}" "$tag"; then
+                _error "节点 $tag 的跳端口 $range 与其他节点冲突"
+                return 1
             fi
-            ;;
-        *)
-            _hy2_persist_v4_rules "$ipt_dir" || ok=1
-            ;;
-    esac
-    return "$ok"
+        done
+        ports+=("$port")
+        ranges+=("$parsed")
+    done
+    [ "${#ports[@]}" -gt 0 ] || return 0
+    command -v iptables >/dev/null 2>&1 || { _error "缺少 iptables，无法恢复端口跳跃"; return 1; }
+    if [ "$mode" != --boot ]; then
+        _hy2_boot_install || { _error "端口跳跃开机恢复服务启用失败"; return 1; }
+    fi
+    local i
+    for i in "${!ports[@]}"; do
+        port=${ports[i]}
+        read -ra args <<< "${ranges[i]}"
+        if created=$(_hy2_add_hop_rules "$port" "${args[@]}") && _hy2_check_hop_rules "$port" "${args[@]}"; then
+            _info "已核验 UDP ${ranges[i]} → $port"
+        else
+            read -ra added <<< "$created"
+            if [ "${#added[@]}" -gt 0 ]; then
+                _hy2_remove_created_hop_rules "$port" "${added[@]}" || _error "回滚 $port 新增规则失败"
+            fi
+            _error "恢复端口跳跃失败: $port"
+            rc=1
+        fi
+    done
+    if [ "$rc" = 0 ] && [ "$mode" != --boot ]; then
+        _hy2_persist_iptables || { _error "清理旧版端口跳跃快照失败"; return 1; }
+    fi
+    return "$rc"
+}
+
+_hy2_show_hop() {
+    local name="$1" port="$2" raw="$3" parsed
+    local -a args=()
+    if _validate_port "$port" && parsed=$(_parse_hop_ranges "$raw"); then
+        read -ra args <<< "$parsed"
+        if _hy2_check_hop_rules "$port" "${args[@]}"; then
+            echo -e "  ${GREEN}●${NC} ${name}: ${CYAN}${raw}${NC} → ${port} (UDP)"
+            return 0
+        fi
+    fi
+    _warn "${name}: 配置为 ${raw} → ${port}，实际规则不完整，请执行 xd hy2-restore"
 }
 
 # hop runtime、持久化、metadata 整体提交；任一失败恢复前态。
@@ -1000,7 +1109,11 @@ _hy2_hop_txn_locked() {
         return 1
     fi
     newmeta=$(_hy2_gen_newmeta "$meta" "$hopmeta") || { _error "重建分享链接失败"; return 1; }
-    # 1+2. runtime 修改 + 原子持久化(失败自动回滚 runtime)。保留 CREATED 集合供 metadata
+    if [ "$op" = add ] && ! _hy2_boot_install; then
+        _error "无法启用端口跳跃开机恢复服务，已取消添加"
+        return 1
+    fi
+    # 1+2. 更新运行时规则、清理旧快照。保留 CREATED 集合供 metadata
     # 提交失败时精确回滚; add 的幂等跳过项不属于本事务, 不能因后续失败而被删除。
     if ! created=$(_hy2_hop_apply "$op" "$port" "$@"); then
         return 1
@@ -1049,8 +1162,8 @@ _hy2_hop_apply() {
             return 1
         }
     fi
-    if ! _hy2_persist_iptables; then
-        _warn "iptables 持久化失败, 回滚运行时规则..."
+    if { [ "$op" = add ] && ! _hy2_check_hop_rules "$port" "$@"; } || ! _hy2_persist_iptables; then
+        _warn "端口跳跃规则核验或旧快照清理失败, 回滚运行时规则..."
         if [ "$op" = add ]; then
             # 只回滚本事务新增的 created; remove 分支则恢复全部(本事务删除的都是本次副作用)
             # shellcheck disable=SC2086
@@ -6286,7 +6399,7 @@ _hy2_toggle_hop() {
 
     if [ -n "$cur_ranges" ]; then
         # 已启用 → 禁用
-        echo -e "  当前端口跳跃: ${GREEN}${cur_display}${NC} → ${port}"
+        _hy2_show_hop "当前端口跳跃" "$port" "$cur_display"
         read -rp "  确认禁用端口跳跃? [y/N]: " ans
         case "$ans" in
             y|Y)
@@ -6379,7 +6492,7 @@ _hy2_view_hop() {
         ranges_display=$(_read_hop_ranges_raw "$meta") || return 1
         filter_port="$port"
         if [ -n "$ranges_display" ]; then
-            echo -e "  ${GREEN}●${NC} ${name}: ${CYAN}${ranges_display}${NC} → ${port} (UDP)"
+            _hy2_show_hop "$name" "$port" "$ranges_display"
             found=1
         fi
     else
@@ -6391,10 +6504,13 @@ _hy2_view_hop() {
             name=$(jq -r '.name' "$f"); port=$(jq -r '.port' "$f")
             ranges_display=$(_read_hop_ranges_raw "$f") || return 1
             if [ -n "$ranges_display" ]; then
-                echo -e "  ${GREEN}●${NC} ${name}: ${CYAN}${ranges_display}${NC} → ${port} (UDP)"
+                _hy2_show_hop "$name" "$port" "$ranges_display"
                 found=1
             fi
         done
+    fi
+    if [ "$found" = 1 ] && ! _hy2_boot_ready; then
+        _warn "未检测到有效的端口跳跃开机恢复服务，请执行 xd hy2-restore"
     fi
     if [ "$found" -eq 0 ]; then
         if [ -n "$preset_tag" ]; then
