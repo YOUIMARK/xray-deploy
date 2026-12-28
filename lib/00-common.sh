@@ -512,7 +512,7 @@ _fsync_path() {   # <path>
 
 # ---------------------------------------------------------------------------
 # 原子写 JSON: 临时文件写 + 校验 + fsync + mv + 目录 fsync(配合 xray -test)
-# 用法: _atomic_write_json <目标文件> <内容>
+# 用法: _atomic_write_json <目标文件> <内容> [预期的原文件内容]
 # 事务账本(phase barrier)、config 与节点元数据的**唯一**提交点, 持久化屏障只加这里。
 # ---------------------------------------------------------------------------
 _atomic_write_json() {
@@ -545,6 +545,12 @@ _atomic_write_json() {
     # 校验全部通过后才刷: 刷一个马上要丢弃的临时文件是白等。数据块必须先于 rename 落盘,
     # 否则 rename 后断电可能留下"新名字 + 空内容"。
     _fsync_path "$tmp"
+    # 外部编辑器不持有脚本锁。调用方提供原文时，尽量在替换前贴近 mv 复核。
+    if [ "$#" -ge 3 ] && { [ -L "$target" ] || [ ! -f "$target" ] || ! printf '%s' "$3" | cmp -s - "$target"; }; then
+        rm -f "$tmp"
+        _error "原文件已变化或无法核对，已取消替换: $target"
+        return 1
+    fi
     if ! mv -f "$tmp" "$target"; then
         rm -f "$tmp"
         _error "替换 JSON 文件失败: $target"

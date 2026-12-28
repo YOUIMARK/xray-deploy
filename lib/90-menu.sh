@@ -317,18 +317,65 @@ _view_log() {
     _press_any_key
 }
 
-# 检查配置
-_check_config() {
-    clear
-    echo
-    if [ ! -x "$XRAY_BIN" ]; then _warn "Xray 未安装"; _press_any_key; return; fi
-    if ! _config_present; then _warn "配置文件不存在"; _press_any_key; return; fi
+# 只调整片段缩进，不合并拆分、不排序。全部片段检查完毕后才开始逐文件原子写入。
+_format_config_fragments_locked() {
+    local f original formatted before after i
+    local -a paths=() originals=() contents=()
+    _require_jq "整理配置缩进" || return 1
+    _txn_allow_config_write || return 1
+    _config_layout_valid || return 1
+    for f in "$CONFIG_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        if [ -L "$f" ]; then
+            _warn "配置片段为符号链接，跳过整理: $f"
+            continue
+        fi
+        # 末尾追加标记，避免命令替换吃掉原文件结尾的换行，供写入前逐字节核对。
+        original=$(cat "$f" && printf '.') || return 1
+        original=${original%.}
+        if ! formatted=$(jq -Mse --indent 2 'select(length == 1 and (.[0] | type == "object")) | .[0]' <<< "$original" 2>/dev/null); then
+            _error "配置片段必须是单个 JSON 对象: $f"
+            return 1
+        fi
+        if [[ $original == *$'\n' ]]; then formatted+=$'\n'; fi
+        [ "$original" != "$formatted" ] || continue
+        # jq 可能合并重复键、改写转义或舍入大整数，遇到非空白差异时保留原件。
+        before=$(printf '%s' "$original" | tr -d ' \t\r\n') || return 1
+        after=$(printf '%s' "$formatted" | tr -d ' \t\r\n') || return 1
+        if [ "$before" != "$after" ]; then
+            _warn "整理可能改变配置内容，已跳过: $f"
+            continue
+        fi
+        paths+=("$f")
+        originals+=("$original")
+        contents+=("$formatted")
+    done
+    for i in "${!paths[@]}"; do
+        _atomic_write_json "${paths[i]}" "${contents[i]}" "${originals[i]}" || return 1
+    done
+    if [ "${#paths[@]}" -gt 0 ]; then
+        _success "已整理 ${#paths[@]} 个配置文件的缩进"
+    fi
+}
+
+# 校验与整理共用同一组锁，避免回写期间覆盖其他菜单操作。
+_check_config_locked() {
+    if [ ! -x "$XRAY_BIN" ]; then _warn "Xray 未安装"; return 1; fi
+    if ! _config_present; then _warn "配置文件不存在"; return 1; fi
     _info "运行 xray -test..."
     if _xray_test_config; then
         _success "配置校验通过"
+        _format_config_fragments_locked || _warn "配置缩进整理未完成"
     else
         _error "配置校验失败"
+        return 1
     fi
+}
+
+_check_config() {
+    clear
+    echo
+    _with_config_lock _with_config_write_barrier _check_config_locked || :
     _press_any_key
 }
 

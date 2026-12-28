@@ -99,6 +99,67 @@ else
     pass 'unreadable fragments make reads fail visibly'
 fi
 
+printf '== menu config check ==\n'
+check_menu_format() (
+    mkdir -p "$CONFIG_DIR" || return 1
+    local a="$CONFIG_DIR/03_custom.json" b="$CONFIG_DIR/20_other.json" log="$TMP/check.log"
+    local compact='{"routing":{"rules":[{"port":"80, 443","network":"tcp"}],"domainStrategy":"AsIs"},"log":{}}'
+    local expected stamp
+    clear() { :; }
+    _press_any_key() { :; }
+    _xray_mem_limit_mib() { :; }
+    cat > "$XRAY_BIN" <<'CORE'
+#!/usr/bin/env bash
+[[ $1 == -test && $2 == -confdir && $3 == "$CONFIG_DIR" &&
+   $XRAY_DEPLOY_LOCK_HELD == 1 && $XRAY_DEPLOY_CORE_LOCK_HELD == 1 ]] || exit 1
+exit "$TEST_RESULT"
+CORE
+    chmod +x "$XRAY_BIN" || return 1
+    export TEST_RESULT=1
+    printf '%s\n' "$compact" > "$a"
+    printf '%s' '{"dns":{"servers":["localhost"]}}' > "$b"
+    cp "$a" "$TMP/original-a"
+    cp "$b" "$TMP/original-b"
+    _check_config > "$log" 2>&1
+    grep -q '配置校验失败' "$log" && cmp -s "$a" "$TMP/original-a" && cmp -s "$b" "$TMP/original-b" || return 1
+
+    TEST_RESULT=0
+    : > "$NODES_DIR/check.porttxn"
+    _check_config > "$log" 2>&1
+    rm -f "$NODES_DIR/check.porttxn"
+    grep -q '配置校验通过' "$log" && cmp -s "$a" "$TMP/original-a" && cmp -s "$b" "$TMP/original-b" || return 1
+    printf '{}\n{}' > "$b"
+    _check_config > "$log" 2>&1
+    cmp -s "$a" "$TMP/original-a" || return 1
+    cp "$TMP/original-b" "$b"
+    _check_config > "$log" 2>&1
+    grep -q '已整理 2 个' "$log" || return 1
+    expected=$(jq --indent 2 . "$TMP/original-a")
+    [ "$(cat "$a")" = "$expected" ] && [ "$(cat "$b")" = "$(jq --indent 2 . "$TMP/original-b")" ] || return 1
+    printf '%s\n' "$expected" | cmp -s - "$a" || return 1
+    stamp=$(stat -c '%i %y' "$a" "$b")
+    _check_config > "$log" 2>&1
+    [ "$stamp" = "$(stat -c '%i %y' "$a" "$b")" ] || return 1
+    printf '%s' '{"dns":{"servers":[],"servers":["localhost"]}}' > "$b"
+    printf '%s' '{"inbounds":[]}' > "$TMP/link-target"
+    ln -s "$TMP/link-target" "$CONFIG_DIR/07_inbounds.json" || return 1
+    _check_config > "$log" 2>&1
+    [ -L "$CONFIG_DIR/07_inbounds.json" ] && [ "$(cat "$TMP/link-target")" = '{"inbounds":[]}' ] || return 1
+    [ "$(cat "$b")" = '{"dns":{"servers":[],"servers":["localhost"]}}' ] || return 1
+
+    # 模拟外部编辑器在临时文件刷盘期间保存，不能用检查时的旧内容覆盖它。
+    cp "$TMP/original-a" "$a"
+    cp "$TMP/original-b" "$b"
+    _fsync_path() {
+        if [[ $1 == "$a".* ]]; then printf '%s' '{"log":{"loglevel":"error"}}' > "$a"; fi
+    }
+    _check_config > "$log" 2>&1
+    grep -q '已取消替换' "$log" && [ "$(cat "$a")" = '{"log":{"loglevel":"error"}}' ] || return 1
+    cmp -s "$b" "$TMP/original-b" && ! compgen -G "$a.*" >/dev/null
+)
+CONFIG_DIR="$TMP/check-confs" XRAY_BIN="$TMP/test-core" \
+    check 'menu 14 formats only validated fragments in place, preserves order and skips unchanged files' check_menu_format
+
 printf '== DNS writes ==\n'
 # DNS 上游列表输入允许全角/半角逗号混用。
 _dns_split_servers 'https://a.example，https://b.example'
