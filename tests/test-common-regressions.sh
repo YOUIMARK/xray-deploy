@@ -69,22 +69,40 @@ producer_failure() (
 setup_case producer
 check 'split producer failure preserves live fragments' producer_failure
 
+# 同一组新增、替换、删除操作，在每一次 rename 前注入失败。
+# _config_write_merged 和 _restore_config 都必须保留完整原件并支持重试。
 partial_commit() (
+    local mode="$1" fail_at n=0 candidate='{"log":{"loglevel":"error"},"dns":{},"stats":{}}'
+    local expected="$TMP/$mode-before" source="$BACKUP_DIR/confs.lastbak"
     printf '{"log":{"loglevel":"warning"}}' > "$CONFIG_DIR/02_log.json"
     printf '{"inbounds":[]}' > "$CONFIG_DIR/07_inbounds.json"
-    cp "$CONFIG_DIR/07_inbounds.json" "$TMP/pc-inbounds"
-    local n=0
-    _atomic_write_json() {
-        n=$((n + 1))
-        [ "$n" -ge 3 ] && return 1
-        mkdir -p "$(dirname "$1")" && printf '%s' "$2" > "$1"
+    printf '保留额外文件' > "$CONFIG_DIR/local.jsonc"
+    cp -r "$CONFIG_DIR" "$expected" || return 1
+    _config_write_merged "$candidate" "$source" || return 1
+    mv() {
+        n=$((n+1))
+        if (( n == fail_at )); then
+            touch "$TMP/injected"
+            return 1
+        fi
+        command mv "$@"
     }
-    ! _config_write_merged '{"version":{"min":"26.4.25","max":""},"log":{"loglevel":"error"},"inbounds":[{"tag":"x"}]}' &&
-        [ "$n" -eq 3 ] &&
-        cmp -s "$CONFIG_DIR/07_inbounds.json" "$TMP/pc-inbounds"
+    publish() {
+        if [ "$mode" = write ]; then _config_write_merged "$candidate"; else _restore_config; fi
+    }
+    for fail_at in 1 2 3 4 5; do
+        rm -f "$TMP/injected"
+        if publish >/dev/null 2>&1 || [ ! -f "$TMP/injected" ]; then return 1; fi
+        diff -r "$expected" "$CONFIG_DIR" || return 1
+    done
+    fail_at=0
+    publish >/dev/null 2>&1 || return 1
+    [ -f "$CONFIG_DIR/local.jsonc" ] && [ "$(_config_jq -c .)" = "$candidate" ]
 )
-setup_case partial
-check 'partial commit reports failure without replacing untouched fragments' partial_commit
+for mode in write restore; do
+    setup_case "partial-$mode"
+    check "$mode 每次替换失败都还原整个目录且可重试" partial_commit "$mode"
+done
 
 invalid_restore() (
     local content="$1"
@@ -95,7 +113,7 @@ invalid_restore() (
         cmp -s "$CONFIG_DIR/02_log.json" "$TMP/live-before"
 )
 case_no=0
-for content in '{broken' '[]'; do
+for content in '{broken' '[]' '' '   ' '{}{}' 'false' 'null'; do
     case_no=$((case_no + 1))
     setup_case "invalid-$case_no"
     check "invalid backup is rejected: [$content]" invalid_restore "$content"

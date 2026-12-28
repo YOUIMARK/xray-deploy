@@ -992,7 +992,9 @@ _txn_allow_config_write() {
         _error "缺少 reset 账本助手 _reset_journal_path; 已拒绝本次配置写入(fail-closed)"
         return 1
     fi
-    if [ -e "$(_reset_journal_path 2>/dev/null)" ]; then
+    local reset_journal
+    reset_journal=$(_reset_journal_path) || return 1
+    if [ -e "$reset_journal" ] || _reset_journal_quarantine_exists "$reset_journal"; then
         _error "存在未收敛的 reset 事务日志, 已拒绝本次配置写入"
         _tip "请重启脚本让 reset 事务先收敛(账本/快照已保留)"
         return 1
@@ -1975,8 +1977,6 @@ _init_config_if_empty_locked() {
     }
     [ -n "$content" ] || { _error "生成默认配置为空, 未写入 $CONFIG_DIR"; return 1; }
     _config_write_merged "$content" || return 1
-    # jq 输出即 2 空格缩进且 _atomic_write_json 已做 jq 校验, 不再做第二遍 jq 写回
-    # 写入失败须返回非 0, 由调用方恢复或保留失败现场。
     _info "已初始化空配置: $CONFIG_DIR"
 }
 

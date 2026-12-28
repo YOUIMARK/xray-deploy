@@ -444,6 +444,8 @@ _hy2_match_target() {
 _hy2_run_rule_line() {   # <iptables|ip6tables> <规则行>
     local bin="$1" line="$2"
     local -a argv=()
+    # -S 输出的固定注释可能带引号，交给命令的参数不能含字面引号。
+    line=${line//\"xray-deploy-hy2-hop\"/xray-deploy-hy2-hop}
     read -r -a argv <<< "$line"
     [ "${#argv[@]}" -gt 0 ] || return 0
     "$bin" -t nat "${argv[@]}"
@@ -515,17 +517,20 @@ _hy2_ipv6_state() {
     printf 'absent\n'; return 0
 }
 
+# 批量清理、单节点操作和持久化过滤共用同一规则边界。
+XD_HY2_HOP_RULE='^-A PREROUTING (.* )?-p udp .* --comment ("xray-deploy-hy2-hop"|xray-deploy-hy2-hop) -j DNAT( |$)'
+
 # 返回: 0 = 有证据表明 runtime 无 hop 规则; 1 = 有规则, 或无观察能力(UNKNOWN)
 _hy2_no_hop_rules_in_runtime() {
-    local q p4 p6 runtime_clean=0
+    local q p4 p6
     if command -v iptables >/dev/null 2>&1; then
         q=$(iptables -t nat -S PREROUTING 2>/dev/null) || return 1
-        printf '%s\n' "$q" | grep -q "xray-deploy-hy2-hop" && return 1
+        grep -Eq "$XD_HY2_HOP_RULE" <<< "$q" && return 1
         # IPv6 统一三态观察；未知时保留现场，不猜测无规则。
         case "$(_hy2_ipv6_state)" in
             ip6tables)
                 q=$(ip6tables -t nat -S PREROUTING 2>/dev/null) || return 1
-                printf '%s\n' "$q" | grep -q "xray-deploy-hy2-hop" && return 1
+                grep -Eq "$XD_HY2_HOP_RULE" <<< "$q" && return 1
                 ;;
             absent) : ;;
             'unknown nft')
@@ -535,7 +540,6 @@ _hy2_no_hop_rules_in_runtime() {
                 _warn "无法确认是否存在 IPv6 跳跃规则(IPv6 nat 注册表读不到或已注册 nat)"
                 return 1 ;;
         esac
-        runtime_clean=1
     else
         # 无 iptables 时须实测 nft 规则集: 规则虽只经 iptables 创建, xtables-nft 下仍落在 nf_tables。
         # 查询失败保持 UNKNOWN; 内核从未使用 nat 才可仅凭 /proc 判定, 持久化文件缺失不构成 runtime 证据。
@@ -544,7 +548,7 @@ _hy2_no_hop_rules_in_runtime() {
                 _warn "iptables 不可用且 nft list ruleset 查询失败, 无法确认是否存在跳跃规则"
                 return 1
             fi
-            if printf '%s\n' "$q" | grep -q "xray-deploy-hy2-hop"; then
+            if [[ $q == *'comment "xray-deploy-hy2-hop"'* ]]; then
                 _warn "iptables 不可用但 nft 规则集中仍含 xray-deploy-hy2-hop 跳跃规则"
                 return 1
             fi
@@ -569,26 +573,25 @@ _hy2_no_hop_rules_in_runtime() {
                         _warn "ip6tables 查询失败, 无法确认是否存在 IPv6 跳跃规则"
                         return 1
                     fi
-                    printf '%s\n' "$q" | grep -q "xray-deploy-hy2-hop" && return 1
+                    grep -Eq "$XD_HY2_HOP_RULE" <<< "$q" && return 1
                 else
                     _warn "iptables 不可用且内核注册了 IPv6 nat 表, 无法确认是否存在 IPv6 跳跃规则; 安装 ip6tables 后重试可解除"
                     return 1
                 fi
             fi
         fi
-        runtime_clean=1
     fi
-    [ "$runtime_clean" -eq 1 ] || return 1
+    return 0
 }
 
-# 持久化文件会在重启时重新加载, 同样必须干净; 但残留可由 runtime 重写收敛, 不等于清理失败。
+# 持久化文件会在重启时重新加载，单独检查其中的项目规则。
 # 返回: 0 = 持久化文件均无 hop 规则(文件缺失视为干净); 1 = 仍含残留或读不到
 _hy2_no_hop_rules_persisted() {
     local f persist_files persist_rc
     persist_files=$(_hy2_iptables_persist_files) || return 1
     while IFS= read -r f; do
         [ -f "$f" ] || continue
-        grep -q "xray-deploy-hy2-hop" "$f" 2>/dev/null; persist_rc=$?
+        grep -Eq "$XD_HY2_HOP_RULE" "$f" 2>/dev/null; persist_rc=$?
         case "$persist_rc" in
             0|2) return 1 ;;
         esac
@@ -599,16 +602,15 @@ _hy2_no_hop_rules_persisted() {
 # 只删持久化文件里的 hop 条目, 不按 runtime 整表覆盖; 读不到或写入失败返回 1。
 _hy2_purge_persisted_hop_rules() {
     local f tmp persist_files grc rc=0
-    local marker='^-A PREROUTING .* --comment "?xray-deploy-hy2-hop"?( |$)'
     persist_files=$(_hy2_iptables_persist_files) || return 1
     while IFS= read -r f; do
         [ -f "$f" ] || continue
-        grep -Eq "$marker" "$f" 2>/dev/null; grc=$?
+        grep -Eq "$XD_HY2_HOP_RULE" "$f" 2>/dev/null; grc=$?
         [ "$grc" -eq 1 ] && continue
         [ "$grc" -eq 0 ] || { rc=1; continue; }
         [ ! -L "$f" ] || { rc=1; continue; }
         tmp=$(mktemp "$f.XXXXXX") || { rc=1; continue; }
-        grep -Ev "$marker" "$f" > "$tmp" 2>/dev/null; grc=$?
+        grep -Ev "$XD_HY2_HOP_RULE" "$f" > "$tmp" 2>/dev/null; grc=$?
         if [ "$grc" -le 1 ] && mv -f "$tmp" "$f" 2>/dev/null; then
             continue
         fi
@@ -618,23 +620,31 @@ _hy2_purge_persisted_hop_rules() {
     return "$rc"
 }
 
-# 快照 iptables 持久化文件; 无文件时不输出。失败返回 1。
+# 只备份即将改动的文件。重置快照与账本同寿命，卸载使用临时目录。
 _hy2_snapshot_persist_files() {
-    local f files dir any=0 n=0
+    local f files dir="" n=0 rc
     files=$(_hy2_iptables_persist_files) || return 1
     while IFS= read -r f; do
-        [ -f "$f" ] && any=1
-    done <<< "$files"
-    [ "$any" -eq 1 ] || return 0
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/xray-hy2-persist.XXXXXX") || return 1
-    : > "$dir/manifest" || { rm -rf "$dir"; return 1; }
-    while IFS= read -r f; do
         [ -f "$f" ] || continue
+        rc=0
+        grep -Eq "$XD_HY2_HOP_RULE" "$f" || rc=$?
+        [ "$rc" -ne 1 ] || continue
+        if [ "$rc" -ne 0 ] || [ -L "$f" ]; then
+            [ -z "$dir" ] || rm -rf "$dir"
+            return 1
+        fi
+        if [ -z "$dir" ]; then
+            if [ -n "${1:-}" ]; then
+                dir="$1/iptables"
+                mkdir -m 700 "$dir" || return 1
+            else
+                dir=$(mktemp -d "${TMPDIR:-/tmp}/xray-hy2-persist.XXXXXX") || return 1
+            fi
+        fi
         n=$((n + 1))
-        cp -p "$f" "$dir/$n" 2>/dev/null || { rm -rf "$dir"; return 1; }
-        printf '%s\n' "$f" >> "$dir/manifest" || { rm -rf "$dir"; return 1; }
+        cp -p "$f" "$dir/$n" && printf '%s\n' "$f" >> "$dir/manifest" || { rm -rf "$dir"; return 1; }
     done <<< "$files"
-    printf '%s\n' "$dir"
+    printf '%s' "$dir"
 }
 
 # 按快照恢复持久化文件; 任一文件失败返回 1, 快照保留供重试。
@@ -681,7 +691,7 @@ _hy2_add_hop_rules() {
         req_end="$req_start"
         [ "$range" = "$req_start" ] || req_end="${range##*:}"
         while IFS= read -r existing; do
-            [[ "$existing" == *xray-deploy-hy2-hop* ]] || continue
+            [[ $existing =~ $XD_HY2_HOP_RULE ]] || continue
             local fields=()
             read -ra fields <<< "$existing"
             existing_range=""; existing_target=""
@@ -707,7 +717,7 @@ _hy2_add_hop_rules() {
         done <<< "$q"
 
         local dports
-        dports=$(printf '%s\n' "$q" | grep "xray-deploy-hy2-hop" \
+        dports=$(printf '%s\n' "$q" | grep -E "$XD_HY2_HOP_RULE" \
                 | grep -e "dport ${range} " -e "dport ${range}\$")
         if [ -n "$dports" ]; then
             if echo "$dports" | _hy2_match_target "$hy2_port" | grep -q .; then
@@ -726,7 +736,7 @@ _hy2_add_hop_rules() {
         if [ -n "$v6ok" ]; then
             local v6_existing v6_range v6_target v6_start v6_end
             while IFS= read -r v6_existing; do
-                [[ "$v6_existing" == *xray-deploy-hy2-hop* ]] || continue
+                [[ $v6_existing =~ $XD_HY2_HOP_RULE ]] || continue
                 local v6_fields=() v6_idx
                 read -ra v6_fields <<< "$v6_existing"
                 v6_range=""; v6_target=""
@@ -748,7 +758,7 @@ _hy2_add_hop_rules() {
                     return 1
                 fi
             done <<< "$v6q"
-            v6d=$(printf '%s\n' "$v6q" | grep "xray-deploy-hy2-hop" \
+            v6d=$(printf '%s\n' "$v6q" | grep -E "$XD_HY2_HOP_RULE" \
                     | grep -e "dport ${range} " -e "dport ${range}\$")
             if [ -n "$v6d" ]; then
                 if ! echo "$v6d" | _hy2_match_target "$hy2_port" | grep -q .; then
@@ -793,7 +803,7 @@ _hy2_remove_hop_rules() {
             return 1
         fi
         # 精确锚定 dport 值(其后必须是空白或行尾) + 目标端口精确匹配, 避免单端口 443 子串误匹配 4430:4440 等其他节点规则
-        specs=$(printf '%s\n' "$q" | grep "xray-deploy-hy2-hop" \
+        specs=$(printf '%s\n' "$q" | grep -E "$XD_HY2_HOP_RULE" \
                 | grep -e "dport ${range} " -e "dport ${range}\$" \
                 | _hy2_match_target "$hy2_port" | sed 's/^-A/-D/')
         local line
@@ -807,7 +817,7 @@ _hy2_remove_hop_rules() {
             _error "无法读取 PREROUTING 规则核验(iptables -S 失败)"
             return 1
         fi
-        remain=$(printf '%s\n' "$q" | grep "xray-deploy-hy2-hop" \
+        remain=$(printf '%s\n' "$q" | grep -E "$XD_HY2_HOP_RULE" \
                 | grep -e "dport ${range} " -e "dport ${range}\$" \
                 | _hy2_match_target "$hy2_port")
         if [ -n "$remain" ]; then
@@ -820,7 +830,7 @@ _hy2_remove_hop_rules() {
                 _error "无法读取 IPv6 PREROUTING 规则, 中止删除"
                 return 1
             fi
-            specs6=$(printf '%s\n' "$q6" | grep "xray-deploy-hy2-hop" \
+            specs6=$(printf '%s\n' "$q6" | grep -E "$XD_HY2_HOP_RULE" \
                     | grep -e "dport ${range} " -e "dport ${range}\$" \
                     | _hy2_match_target "$hy2_port" | sed 's/^-A/-D/')
             while IFS= read -r line; do
@@ -832,7 +842,7 @@ _hy2_remove_hop_rules() {
                 _error "无法读取 IPv6 PREROUTING 规则核验, 中止删除"
                 return 1
             fi
-            remain=$(printf '%s\n' "$q6" | grep "xray-deploy-hy2-hop" \
+            remain=$(printf '%s\n' "$q6" | grep -E "$XD_HY2_HOP_RULE" \
                     | grep -e "dport ${range} " -e "dport ${range}\$" \
                     | _hy2_match_target "$hy2_port")
             if [ -n "$remain" ]; then
@@ -1179,7 +1189,7 @@ _hy2_remove_created_hop_rules() {
         [ -n "$range" ] || continue
         if [ "$family" = v6 ]; then cmd=ip6tables; else cmd=iptables; fi
         q=$($cmd -t nat -S PREROUTING 2>/dev/null) || { rc=1; continue; }
-        specs=$(printf '%s\n' "$q" | grep 'xray-deploy-hy2-hop' \
+        specs=$(printf '%s\n' "$q" | grep -E "$XD_HY2_HOP_RULE" \
             | grep -e "dport ${range} " -e "dport ${range}\$" \
             | _hy2_match_target "$port" | sed 's/^-A/-D/') || specs=""
         while IFS= read -r line; do
@@ -1187,7 +1197,7 @@ _hy2_remove_created_hop_rules() {
             _hy2_run_rule_line "$cmd" "$line" 2>/dev/null || rc=1
         done <<< "$specs"
         q=$($cmd -t nat -S PREROUTING 2>/dev/null) || { rc=1; continue; }
-        remain=$(printf '%s\n' "$q" | grep 'xray-deploy-hy2-hop' \
+        remain=$(printf '%s\n' "$q" | grep -E "$XD_HY2_HOP_RULE" \
             | grep -e "dport ${range} " -e "dport ${range}\$" \
             | _hy2_match_target "$port") || remain=""
         [ -z "$remain" ] || rc=1
@@ -1519,64 +1529,90 @@ _read_hop_ranges_raw() {
 }
 
 # 单节点操作和跨节点冲突检查共用校验。字段缺失表示未启用，出现空值或坏区间则拒绝整批。
+XD_HOP_RANGES_JQ='
+    def ranges:
+        if has("hop_ranges") | not then []
+        else
+            .hop_ranges
+            | if type == "number" then tostring else . end
+            | if type != "string" or test("[^0-9,: \\t\\n-]") then error("hop_ranges") else . end
+            | gsub("-"; ":") | [scan("[^, \\t\\n]+")]
+            | if length == 0 then error("空 hop_ranges") else . end
+            | map(if test("^[0-9]+(:[0-9]+)?$") then . else error("非法端口段") end
+                | (split(":") | map(tonumber)) as $p
+                | if 1 <= $p[0] and $p[0] <= $p[-1] and $p[-1] <= 65535 then
+                      (if $p[0] == $p[-1] then $p[0] | tostring else $p | join(":") end)
+                  else error("端口范围越界或倒置") end)
+        end;
+'
+
 _read_hop_ranges() {
     [ "$#" -gt 0 ] || return 0
-    jq -nr --argjson expected "$#" "$XD_NODE_OBJECTS_JQ"'
-        def ranges:
-            if has("hop_ranges") | not then []
-            else
-                .hop_ranges
-                | if type == "number" then tostring else . end
-                | if type != "string" or test("[^0-9,: \\t\\n-]") then error("hop_ranges") else . end
-                | gsub("-"; ":") | [scan("[^, \\t\\n]+")]
-                | if length == 0 then error("空 hop_ranges") else . end
-                | map(if test("^[0-9]+(:[0-9]+)?$") then . else error("非法端口段") end
-                    | (split(":") | map(tonumber)) as $p
-                    | if 1 <= $p[0] and $p[0] <= $p[-1] and $p[-1] <= 65535 then .
-                      else error("端口范围越界或倒置") end)
-            end;
+    jq -nr --argjson expected "$#" "$XD_NODE_OBJECTS_JQ$XD_HOP_RANGES_JQ"'
         [nodes(ranges) | .value[]] | join(" ")
     ' "$@" || { _error "无法安全读取节点跳跃区间，请核对节点元数据"; return 1; }
+}
+
+# reset 和卸载只处理启用了跳跃的 Hy2。整批校验后输出“目标端口 区间...”。
+_hy2_cleanup_rows() {
+    local f rows files=()
+    for f in "$NODES_DIR"/*.json; do
+        [ -f "$f" ] && files+=("$f")
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    local filter="$XD_NODE_OBJECTS_JQ$XD_HOP_RANGES_JQ"'
+        nodes(if .protocol == "hysteria2" and has("hop_ranges") then
+            (.port | tostring) as $port
+            | if ($port | test("^[1-9][0-9]{0,4}\\z") and tonumber <= 65535)
+              then ([$port] + ranges | join(" "))
+              else error("跳跃目标端口异常") end
+            else null end)
+        | .value // empty'
+    if rows=$(jq -nr --argjson expected "${#files[@]}" "$filter" "${files[@]}" 2>/dev/null); then
+        printf '%s' "$rows"
+        return 0
+    fi
+    # 延续卸载语义：坏文件告警跳过，能识别的 Hy2 节点不能带着非法区间继续。
+    for f in "${files[@]}"; do
+        if ! jq -se 'length == 1 and (.[0]|type == "object")' "$f" >/dev/null 2>&1; then
+            _warn "节点元数据损坏, 跳过 hop 清理检查: ${f##*/}"
+            continue
+        fi
+        jq -nr --argjson expected 1 "$filter" "$f" || return 1
+    done
 }
 
 # 列出所有 xray-deploy 端口跳跃规则(IPv4 + IPv6)
 _hy2_list_all_hop_rules() {
     if command -v iptables >/dev/null 2>&1; then
-        iptables -t nat -S PREROUTING 2>/dev/null | grep "xray-deploy-hy2-hop" || true
+        iptables -t nat -S PREROUTING 2>/dev/null | grep -E "$XD_HY2_HOP_RULE" || true
     fi
     if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -t nat -S PREROUTING 2>/dev/null | grep "xray-deploy-hy2-hop" || true
+        ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E "$XD_HY2_HOP_RULE" || true
     fi
 }
 
-# 清理候选输出 family(4/6)+精确 spec；仅匹配本项目规则，查询失败不产出成功结果。
+# 清单按原链顺序记录「地址族:位置 -A PREROUTING ...」。位置仅用于回滚，删除始终按完整规则。
 _hy2_hop_cleanup_candidates() {
-    [ -d "$NODES_DIR" ] || return 0
-    local f proto port ranges any=0
-    # 先判"是否真有会被删除的节点": 没有 hop 的机器不因 iptables 缺失而阻塞 reset/uninstall。
-    # 谓词与下面清理循环一致(protocol=hysteria2 + 非空 ranges + 非空 port)。
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-        [ "$proto" = "hysteria2" ] || continue
-        port=$(jq -r '.port' "$f" 2>/dev/null)
-        [ -n "$port" ] || continue
-        ranges=$(_read_hop_ranges "$f") || return 1
-        [ -n "$ranges" ] || continue
-        any=1
-        break
-    done
-    [ "$any" -eq 1 ] || return 0
-    command -v iptables >/dev/null 2>&1 || return 1
-    local q q6="" v6ok=0
+    local rows port
+    rows=$(_hy2_cleanup_rows) || return 1
+    [ -n "$rows" ] || return 0
+    if ! command -v iptables >/dev/null 2>&1; then
+        _hy2_no_hop_rules_at_all || {
+            _error "iptables 不可用, 无法安全清理端口跳跃规则(存在 hop metadata), 已保留节点数据"
+            return 1
+        }
+        _warn "iptables 不可用, 但未发现端口跳跃规则残留(hop metadata 按无残留继续清理)"
+        return 0
+    fi
+    local q q6="" family line
     q=$(iptables -t nat -S PREROUTING 2>/dev/null) || return 1
     # IPv6 与另两个观察点同口径走 _hy2_ipv6_state 三态: 未知/无法观察都不得
     # 漏出可能存在的 IPv6 规则, 否则恢复源不完整。
     case "$(_hy2_ipv6_state)" in
         ip6tables)
             # IPv6 与 IPv4 同为"会被删除的 runtime": 查不到就建不起恢复源 ⇒ 返回 1(fail-closed)。
-            q6=$(ip6tables -t nat -S PREROUTING 2>/dev/null) || return 1
-            v6ok=1 ;;
+            q6=$(ip6tables -t nat -S PREROUTING 2>/dev/null) || return 1 ;;
         absent) : ;;
         'unknown nft')
             _error "ip6tables 不可用但检测到 nft, 无法枚举 IPv6 端口跳跃恢复源"
@@ -1585,205 +1621,149 @@ _hy2_hop_cleanup_candidates() {
             _error "无法确认 IPv6 NAT 状态(nat 注册表读不到或已注册), 无法枚举 IPv6 端口跳跃恢复源"
             return 1 ;;
     esac
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-        [ "$proto" = "hysteria2" ] || continue
-        port=$(jq -r '.port' "$f" 2>/dev/null)
-        [ -n "$port" ] || continue
-        ranges=$(_read_hop_ranges "$f") || return 1
-        [ -n "$ranges" ] || continue
-        # 目标端口在节点间唯一(即 hy2 监听端口), 故按 target 取到的就是本节点的全部规则;
-        # 即便 metadata 的 range 与 runtime 有出入, 作为"恢复源"取超集也是安全的(回滚只补缺失项)。
-        printf '%s\n' "$q" | grep "xray-deploy-hy2-hop" | _hy2_match_target "$port" | sed 's/^/4 /'
-        if [ "$v6ok" -eq 1 ]; then
-            printf '%s\n' "$q6" | grep "xray-deploy-hy2-hop" | _hy2_match_target "$port" | sed 's/^/6 /'
-        fi
+    # 区间和目标端口必须同时匹配。快照与删除共用同一份清单。
+    local -A targets=()
+    local ranges position
+    while read -r port ranges; do targets[$port]+=" $ranges "; done <<< "$rows"
+    for family in 4 6; do
+        [ "$family" = 6 ] && q=$q6
+        position=0
+        while IFS= read -r line; do
+            [[ $line == "-A PREROUTING "* ]] || continue
+            position=$((position+1))
+            [[ $line =~ $XD_HY2_HOP_RULE && $line =~ --to-destination\ :([0-9]+)(\ |$) ]] || continue
+            port=${BASH_REMATCH[1]}
+            [[ $line =~ \ --dport\ ([0-9:]+)(\ |$) &&
+               ${targets[$port]:-} == *" ${BASH_REMATCH[1]} "* ]] || continue
+            printf '%s:%s %s\n' "$family" "$position" "$line"
+        done <<< "$q"
     done
 }
 
-# 恢复候选用 family+spec 精确添加；幂等查询失败也算恢复失败。
-_hy2_restore_hop_rules() {
-    local line fam spec q="" cur_fam="" ok=0
+# 同一个 xtables 后端的多条增删一次提交。只传指定的 -A/-I/-D，保留其它链和规则。
+_hy2_apply_hop_rules() {
+    local bin="$1" path spec
+    shift
     [ "$#" -gt 0 ] || return 0
-    for line in "$@"; do
-        [ -n "$line" ] || continue
-        fam="${line%% *}"; spec="${line#* }"
-        case "$fam" in
-            4) [ "$spec" != "$line" ] || { ok=1; continue; } ;;
-            6) [ "$spec" != "$line" ] || { ok=1; continue; } ;;
-            *) ok=1; continue ;;
-        esac
-        if [ "$cur_fam" != "$fam" ]; then
-            if [ "$fam" = "4" ]; then
-                command -v iptables >/dev/null 2>&1 || { ok=1; cur_fam="$fam"; q=""; continue; }
-                q=$(iptables -t nat -S PREROUTING 2>/dev/null) || { ok=1; q=""; }
-            else
-                command -v ip6tables >/dev/null 2>&1 || { ok=1; cur_fam="$fam"; q=""; continue; }
-                q=$(ip6tables -t nat -S PREROUTING 2>/dev/null) || { ok=1; q=""; }
-            fi
-            cur_fam="$fam"
-        fi
-        printf '%s\n' "$q" | grep -qF -- "$spec" && continue
-        # spec 来自 `iptables -S`(`-A PREROUTING ...`, 无引号空白), 直接作为命令回放。
-        # shellcheck disable=SC2086
-        if [ "$fam" = "4" ]; then
-            if iptables -t nat $spec 2>/dev/null; then
-                q=$(iptables -t nat -S PREROUTING 2>/dev/null) || { ok=1; q=""; }
-            else
-                ok=1
-            fi
-        else
-            if ip6tables -t nat $spec 2>/dev/null; then
-                q=$(ip6tables -t nat -S PREROUTING 2>/dev/null) || { ok=1; q=""; }
-            else
-                ok=1
-            fi
-        fi
+    path=$(command -v "$bin") || return 1
+    if [[ $# -gt 1 && $path == /* && $path -ef $path-restore ]]; then
+        printf '%s\n' '*nat' "$@" COMMIT | "$path-restore" --noflush
+        return
+    fi
+    for spec in "$@"; do
+        _hy2_run_rule_line "$bin" "$spec" || return 1
     done
-    return "$ok"
 }
 
-# 回滚并刷新持久化均成功才返回0；否则返回1且保留现场。
-# --snapshot <dir>: 持久化文件按快照恢复, 不按 runtime 整表覆盖。
-_hy2_restore_hop_rules_checked() {
-    local snapshot=""
-    if [ "${1:-}" = "--snapshot" ]; then
-        [ "$#" -ge 2 ] || return 1
-        snapshot="$2"
-        shift 2
-    fi
-    [ "$#" -gt 0 ] || [ -n "$snapshot" ] || return 0
-    if [ "$#" -gt 0 ] && ! _hy2_restore_hop_rules "$@"; then
-        _error "回滚未能恢复全部端口跳跃规则, metadata 与 runtime 可能分裂, 请手动检查: iptables -t nat -S PREROUTING"
-        return 1
-    fi
-    if [ -n "$snapshot" ]; then
-        if ! _hy2_restore_persist_files "$snapshot"; then
-            _error "端口跳跃规则已恢复到 runtime, 但持久化文件按快照恢复失败: 现场已保留待重试"
-            return 1
-        fi
-    elif ! _hy2_persist_iptables; then
-        _error "端口跳跃规则已恢复到 runtime, 但持久化刷新失败: 重启后状态可能不一致, 现场已保留待重试"
-        return 1
-    fi
-    return 0
-}
-
-# 全节点 hop 清理先保存候选再删除和持久化；失败恢复候选。
-_hy2_cleanup_all_hops() {
-    local found=0 residual=0 metadata_hop=0
-    local saved=()
-    local meta persist_snapshot="" restore_ok=0
-    for meta in "$NODES_DIR"/*.json; do
-        [ -f "$meta" ] || continue
-        local tag="${meta##*/}"
-        tag="${tag%.json}"
-        local proto=""
-        proto=$(jq -r '.protocol // empty' "$meta" 2>/dev/null) || proto=""
-        # 只有 Hy2 节点拥有 hop 规则; 非 Hy2/不可解析的 metadata 不参与校验,
-        # 避免无关节点损坏时阻塞卸载/reset。
-        if [ "$proto" != "hysteria2" ]; then
-            jq -e . "$meta" >/dev/null 2>&1 || _warn "节点元数据损坏, 跳过 hop 清理检查: $tag"
-            continue
-        fi
-        local checked_ranges
-        checked_ranges=$(_read_hop_ranges "$meta") || return 1
-        [ -z "$checked_ranges" ] || metadata_hop=1
-    done
-    if [ "$metadata_hop" -eq 1 ] && ! command -v iptables >/dev/null 2>&1; then
-        # metadata 声明有 hop 规则但无 iptables 可精确 -D: 先实测证明 runtime 干净才继续,
-        # 否则保留部署树, 不猜测规则已清空。
-        if _hy2_no_hop_rules_at_all; then
-            _warn "iptables 不可用, 但未发现端口跳跃规则残留(hop metadata 按无残留继续清理)"
-        else
-            _error "iptables 不可用, 无法安全清理端口跳跃规则(存在 hop metadata), 已保留节点数据"
-            return 1
-        fi
-    fi
-    # 先快照持久化文件; 失败时不改动任何 iptables 状态。清理失败按原内容恢复,
-    # 避免回滚时拿 runtime 快照整表覆盖, 丢掉用户已持久化但当前未加载的规则。
-    if ! persist_snapshot=$(_hy2_snapshot_persist_files); then
-        _error "无法备份 iptables 持久化文件, 已中止端口跳跃清理"
-        return 1
-    fi
-    if command -v iptables >/dev/null 2>&1 && [ -d "$NODES_DIR" ]; then
-        local _cand_all _cand
-        # 恢复源建不起来就绝不动 runtime(否则失败后无法回补, 直接造成 metadata/runtime 分裂)。
-        if ! _cand_all=$(_hy2_hop_cleanup_candidates 2>/dev/null); then
-            _error "无法枚举待清理的端口跳跃规则(恢复源获取失败), 已中止清理以避免 metadata/runtime 分裂"
-            [ -n "$persist_snapshot" ] && rm -rf "$persist_snapshot"
-            return 1
-        fi
-        while IFS= read -r _cand; do
-            [ -n "$_cand" ] && saved+=("$_cand")
-        done <<< "$_cand_all"
-        for f in "$NODES_DIR"/*.json; do
-            [ -f "$f" ] || continue
-            local proto; proto=$(jq -r '.protocol' "$f" 2>/dev/null)
-            [ "$proto" = "hysteria2" ] || continue
-            local port ranges
-            port=$(jq -r '.port' "$f" 2>/dev/null)
-            if ! ranges=$(_read_hop_ranges "$f"); then
-                [ -n "$persist_snapshot" ] && rm -rf "$persist_snapshot"
-                return 1
-            fi
-            if [ -n "$ranges" ] && [ -n "$port" ]; then
-                # shellcheck disable=SC2086
-                _hy2_remove_hop_rules "$port" $ranges || residual=1
-                found=1
+# -D 按规则删除首个匹配项。先扣除还在链上的份数，再按原位置补回缺失的前几份。
+# 旧账本没有位置，或重启后前面的规则已消失时，追加到链尾。
+_hy2_restore_hop_rules() {
+    local family bin line prefix spec position q count pass rc=0 missing=() rules=()
+    local quoted='"xray-deploy-hy2-hop"'
+    local -A need=()
+    for family in 4 6; do
+        rules=()
+        for line in "$@"; do
+            [[ $line =~ ^[46](:[1-9][0-9]*)?\ -A\ PREROUTING\  ]] || return 1
+            [[ $line == "$family"* ]] && rules+=("${line//$quoted/xray-deploy-hy2-hop}")
+        done
+        [ "${#rules[@]}" -gt 0 ] || continue
+        if [ "$family" = 4 ]; then bin=iptables; else bin=ip6tables; fi
+        for pass in restore verify; do
+            q=$("$bin" -t nat -S PREROUTING 2>/dev/null) || { rc=1; break; }
+            need=()
+            for line in "${rules[@]}"; do
+                spec=${line#* }
+                if [[ $line == "$family:"* ]]; then
+                    need[$spec]=$(( ${need[$spec]:-0} + 1 ))
+                else
+                    need[$spec]=1
+                fi
+            done
+            count=0
+            while IFS= read -r line; do
+                [[ $line == "-A PREROUTING "* ]] || continue
+                count=$((count+1))
+                if [[ ${need[$line]:-0} -gt 0 ]]; then need[$line]=$(( ${need[$line]} - 1 )); fi
+            done <<< "${q//$quoted/xray-deploy-hy2-hop}"
+            missing=()
+            for line in "${rules[@]}"; do
+                spec=${line#* }
+                [ "${need[$spec]}" -gt 0 ] || continue
+                need[$spec]=$(( ${need[$spec]} - 1 ))
+                prefix=${line%% *}
+                position=${prefix#*:}
+                if [[ $prefix == *:* && $position -le $count ]]; then
+                    missing+=("-I PREROUTING $position ${spec#-A PREROUTING }")
+                else
+                    missing+=("$spec")
+                fi
+                count=$((count+1))
+            done
+            [ "${#missing[@]}" -gt 0 ] || break
+            if [ "$pass" = verify ] || ! _hy2_apply_hop_rules "$bin" "${missing[@]}"; then
+                rc=1
+                break
             fi
         done
+    done
+    return "$rc"
+}
+
+# 旧版持久化文件按原件恢复。常规的 _hy2_persist_iptables 会清除这些行，不能用于回滚。
+_hy2_restore_hop_rules_checked() {
+    local snapshot="$1" rc=0
+    shift
+    if [ "$#" -gt 0 ] && ! _hy2_restore_hop_rules "$@"; then
+        _error "未能恢复全部端口跳跃规则，请检查 iptables 与 ip6tables 的 PREROUTING 链"
+        rc=1
     fi
-    if [ "$found" -eq 1 ] && ! _hy2_purge_persisted_hop_rules; then
-        _error "iptables 持久化文件中的端口跳跃规则删除失败, 清理未完成"
-        residual=1
+    if [ -n "$snapshot" ] && ! _hy2_restore_persist_files "$snapshot"; then
+        _error "端口跳跃持久化文件恢复失败，快照保留在 $snapshot"
+        rc=1
     fi
-    # 无 metadata 也要观察实际DNAT；不能以无节点文件代替清理结果。
-    if ! declare -F _hy2_no_hop_rules_in_runtime >/dev/null 2>&1 || ! _hy2_no_hop_rules_in_runtime; then
-        _error "无法证明端口跳跃规则已清空, 或仍存在孤儿规则; 已保留现场, 请手动检查 iptables -t nat -S PREROUTING"
-        residual=1
-    elif [ "$residual" -eq 0 ] && ! _hy2_no_hop_rules_persisted; then
-        # runtime 已证明干净: 持久化文件里的残留只会在重启后复活旧规则(常见于旧安装或手工测试遗留),
-        # 只删 hop 条目即可收敛, 不按 runtime 整表覆盖, 避免丢失用户已持久化但当前未加载的规则。
-        if ! _hy2_purge_persisted_hop_rules; then
-            _error "持久化文件仍含端口跳跃规则, 但删除残留条目失败; 请检查 iptables 持久化文件后重试"
-            residual=1
-        elif ! _hy2_no_hop_rules_persisted; then
-            _error "持久化文件仍含端口跳跃规则, 重启后会恢复旧规则; 请手动检查: $( _hy2_iptables_persist_files | tr '\n' ' ' )"
-            residual=1
-        else
-            _info "持久化文件中残留的端口跳跃规则已删除"
-        fi
-    fi
-    if [ "$residual" -ne 0 ]; then
-        if [ "${#saved[@]}" -gt 0 ] || [ -n "$persist_snapshot" ]; then
-            if [ "${#saved[@]}" -gt 0 ]; then
-                _error "端口跳跃清理未完成, 正在回滚本次已删除的规则, 使 metadata 与 runtime 保持一致..."
-            else
-                _error "端口跳跃清理未完成, 正在按快照恢复持久化文件..."
-            fi
-            if [ -n "$persist_snapshot" ]; then
-                _hy2_restore_hop_rules_checked --snapshot "$persist_snapshot" "${saved[@]}" || restore_ok=1
-            else
-                _hy2_restore_hop_rules_checked "${saved[@]}" || restore_ok=1
-            fi
-            if [ "$restore_ok" -eq 0 ]; then
-                [ -n "$persist_snapshot" ] && rm -rf "$persist_snapshot"
-                _error "已回滚到清理前状态; 节点数据保留, 请处理后重试"
-            else
-                _error "回滚未完整收敛(见上), 请手动检查 iptables 与持久化文件后重试"
-                [ -n "$persist_snapshot" ] && _error "持久化文件快照保留: $persist_snapshot"
-            fi
-        else
-            _error "端口跳跃规则清理未完成, 请手动检查 iptables -t nat -S PREROUTING"
-        fi
+    return "$rc"
+}
+
+# 只删除调用方已保存的规则。重置与卸载分别负责自己的快照和回滚。
+_hy2_clear_hop_rules() {
+    local rule v4=() v6=()
+    for rule in "$@"; do
+        case "$rule" in
+            '4:'*' -A PREROUTING '*) v4+=("-D ${rule#* -A }") ;;
+            '6:'*' -A PREROUTING '*) v6+=("-D ${rule#* -A }") ;;
+            *) return 1 ;;
+        esac
+    done
+    _hy2_apply_hop_rules iptables "${v4[@]}" || return 1
+    _hy2_apply_hop_rules ip6tables "${v6[@]}" || return 1
+    # 即使没有节点记录，也要排查运行中的孤儿规则。
+    if ! _hy2_no_hop_rules_in_runtime; then
+        _error "无法确认端口跳跃规则已清空，请检查 iptables 与 ip6tables 的 PREROUTING 链"
         return 1
     fi
-    if [ -n "$persist_snapshot" ]; then
-        rm -rf "$persist_snapshot" 2>/dev/null || _warn "无法删除持久化文件快照: $persist_snapshot"
+    if ! _hy2_no_hop_rules_persisted; then
+        _hy2_purge_persisted_hop_rules && _hy2_no_hop_rules_persisted || {
+            _error "无法清除持久化文件中的旧跳跃规则"
+            return 1
+        }
+        _info "持久化文件中残留的端口跳跃规则已删除"
     fi
     return 0
+}
+
+_hy2_cleanup_all_hops() {
+    local candidates saved=() snapshot rc=0
+    candidates=$(_hy2_hop_cleanup_candidates) || return 1
+    [ -z "$candidates" ] || mapfile -t saved <<< "$candidates"
+    snapshot=$(_hy2_snapshot_persist_files "") || { _error "无法备份 iptables 持久化文件"; return 1; }
+    if ! _hy2_clear_hop_rules "${saved[@]}"; then
+        _hy2_restore_hop_rules_checked "$snapshot" "${saved[@]}" || return 1
+        _error "端口跳跃清理失败，已恢复规则并保留节点数据"
+        rc=1
+    fi
+    [ -z "$snapshot" ] || rm -rf "$snapshot" || _warn "无法删除持久化文件快照: $snapshot"
+    return "$rc"
 }
 
 # ---------------------------------------------------------------------------

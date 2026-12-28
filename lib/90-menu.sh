@@ -632,18 +632,17 @@ _reset_config() {
         _tip "请先安装 jq(主菜单启动时也会自动尝试安装), 再执行重置"
         return 1
     fi
-    if _config_present; then
-        local ncount ans
-        ncount=$(_node_count 2>/dev/null)
-        echo -e "  ${YELLOW}当前有 ${ncount} 个节点, 重置将清空所有节点配置${NC}"
-        read -rp "  确认清空并重置全部配置? [y/N]: " ans
-        case "$ans" in
-            y|Y) ;;
-            *) _info "已取消"; return 0 ;;
-        esac
-    fi
+    # 配置目录损坏或为空时，节点元数据仍可能存在。
+    local ncount ans
+    ncount=$(_node_count)
+    echo -e "  ${YELLOW}当前有 ${ncount} 个节点, 重置将清空所有节点配置${NC}"
+    read -rp "  确认清空并重置全部配置? [y/N]: " ans
+    case "$ans" in
+        y|Y) ;;
+        *) _info "已取消"; return 0 ;;
+    esac
     # 全站破坏性锁序 install → config → core，防卸载拆掉正在写的部署树。
-    _with_deploy_install_lock _with_config_lock _reset_config_locked
+    _with_deploy_install_lock _with_config_lock _with_core_lock _reset_config_locked
 }
 
 # reset：prepared → committed → runtime_verified，仅第三阶段清理。
@@ -671,15 +670,6 @@ _reset_fsync_rename() {   # <source> <destination>
     [ "$destination_dir" = "$source_dir" ] || _reset_fsync_required "$destination_dir"
 }
 
-_reset_journal_quarantine_exists() {
-    local journal="$1" bad
-    [ -e "${journal}.corrupt" ] && return 0
-    for bad in "${journal}.corrupt."*; do
-        [ -e "$bad" ] && return 0
-    done
-    return 1
-}
-
 _reset_journal_quarantine() {   # <journal> <原因>
     local journal="$1" why="$2" bad i=0 sync_failed=0
     bad="${journal}.corrupt"
@@ -695,108 +685,82 @@ _reset_journal_quarantine() {   # <journal> <原因>
     return 1
 }
 
-# prepared 文件恢复只用事务私有快照；重置前无配置则恢复为无配置。
-_reset_config_snapshot_restore() {   # <stage> <nodes_moved> <had_config>
-    local stage="$1" nodes_moved="$2" had_config="$3" ok=0 f content=""
-    if [ "$had_config" -eq 1 ]; then
-        if [ -z "${JQ_MERGE_OBJECTS:-}" ]; then
-            _error "缺少合并常量, 配置回滚已中止"
-            _tip "请在主菜单执行 [脚本更新] 完整更新一次后重试"
-            return 1
-        fi
-        if ls -1 "$stage/confs"/*.json >/dev/null 2>&1; then
-            content=$(cat "$stage/confs"/*.json 2>/dev/null | jq -s "$JQ_MERGE_OBJECTS") || content=""
-            if [ -z "$content" ] || ! _config_write_merged "$content"; then
-                _error "配置回滚失败, 请手动从快照副本恢复: $stage/confs"
-                ok=1
-            else
-                for f in "$CONFIG_DIR"/*.json; do
-                    [ -f "$f" ] || continue
-                    _reset_fsync_required "$f" || ok=1
-                done
-                _reset_fsync_required "$CONFIG_DIR" || ok=1
-            fi
-        else
-            # 私有副本缺失/空即 UNKNOWN，保留现场，不退共享 lastbak。
-            _error "事务快照中的配置副本缺失或为空, 无法确认恢复源; 已保留现场供人工检查: $stage/confs"
-            ok=1
-        fi
-    else
-        if ! rm -rf "$CONFIG_DIR" 2>/dev/null || ! _reset_fsync_required "$DEPLOY_DIR"; then ok=1; fi
+# 只刷目录不能保证各片段的数据已落盘。
+_reset_sync_config() {
+    local f
+    CONFIG_DIR="$1" _config_present || return 1
+    for f in "$1"/*.json; do
+        _reset_fsync_required "$f" || return 1
+    done
+    _reset_fsync_required "$1"
+}
+
+# 调用方确认原目录存在后才移除重置产生的目录。两个父目录在恢复完成后一起刷盘。
+_reset_restore_directory() {
+    rm -rf "$2" && mv "$1" "$2" && _reset_fsync_required "$2"
+}
+
+# 新版只移动目录。快照中没有该目录表示尚未移动，或上次恢复已移回。
+# 升级时可能遇到旧版 prepared 账本，它只保存 JSON 副本，不能拿共享 lastbak 代替。
+_reset_config_snapshot_restore() {
+    local stage="$1" source="$2"
+    if [ -d "$stage/original" ]; then
+        _reset_restore_directory "$stage/original" "$CONFIG_DIR" || return 1
+    elif [ "$source" = copy ]; then
+        _config_restore_from "$stage/confs" && _reset_sync_config "$CONFIG_DIR" || return 1
+    elif [ "$source" = empty ]; then
+        rm -f "$CONFIG_DIR"/*.json || return 1
+        [ ! -d "$CONFIG_DIR" ] || _reset_fsync_required "$CONFIG_DIR" || return 1
     fi
-    if [ "$nodes_moved" -eq 1 ]; then
-        if ! rm -rf "$NODES_DIR" 2>/dev/null; then
-            ok=1
-        elif ! mv "$stage/nodes" "$NODES_DIR" 2>/dev/null; then
-            ok=1
-        elif ! _reset_fsync_rename "$stage/nodes" "$NODES_DIR"; then
-            ok=1
-        fi
+    if [ -d "$stage/nodes" ]; then
+        _reset_restore_directory "$stage/nodes" "$NODES_DIR" || return 1
     fi
-    if [ "$ok" -eq 0 ]; then
-        if ! rm -rf "$stage" 2>/dev/null || [ -e "$stage" ] || \
-           ! _reset_fsync_required "$(dirname "$stage")"; then
-            ok=1
-        fi
-    fi
-    return "$ok"
+    _reset_fsync_required "$stage" && _reset_fsync_required "$DEPLOY_DIR"
 }
 
 # 写 reset 账本(唯一入口): 先经 `_atomic_write_json` 落盘, 再用严格的 `_reset_fsync_required`
 # 复核日志文件与父目录。**不依赖 _atomic_write_json 的 _fsync_path**: 后者是尽力而为(best-effort),
 # 定向失败会退到裸 sync 且不传播失败; reset 删除配置/iptables 前 journal 必须可靠落盘。
-_reset_journal_write() {   # <journal> <snapshot> <phase> <had_json> <specs_json>
+_reset_journal_write() {   # <journal> <snapshot> <phase> [按原顺序排列的规则行]
     local content
-    content=$(jq -nc --arg snap "$2" --arg phase "$3" --argjson had "$4" --argjson specs "$5" \
-        '{snapshot:$snap,phase:$phase,had_config:$had,hop_specs:$specs}') || return 1
+    content=$(printf '%s' "${4:-}" | jq -Rsc --arg snap "$2" --arg phase "$3" \
+        '{version:2,snapshot:$snap,phase:$phase,hop_specs:split("\n")}') || return 1
     _atomic_write_json "$1" "$content" || return 1
     _reset_fsync_required "$1" || return 1
     _reset_fsync_required "$(dirname "$1")"
 }
 
-# 回补 journal 里记录的、本次 reset 已删除的端口跳跃规则(只补缺失项, 幂等)。
-# reset 失败回滚与启动恢复共用; 无 hop_specs / 助手缺失时如实返回。
-_reset_config_replay_hop_specs_locked() {   # <journal>
-    local journal="$1" specs=() line
-    [ -f "$journal" ] || return 0
-    while IFS= read -r line; do
-        [ -n "$line" ] && specs+=("$line")
-    done <<< "$(jq -r '.hop_specs[]? // empty' "$journal" 2>/dev/null)"
-    [ "${#specs[@]}" -gt 0 ] || return 0
-    if ! declare -F _hy2_restore_hop_rules_checked >/dev/null 2>&1; then
-        _error "缺少 hop 回滚助手, 无法恢复本次删除的端口跳跃规则; 请手动检查 iptables"
-        return 1
-    fi
-    _hy2_restore_hop_rules_checked "${specs[@]}"
-}
-
-# 回滚 + 清 journal(仅回滚完整时才清账本); 不完整则保留 journal 与快照供启动期重试。
-# 顺序: 先回补 iptables(读取 journal), 再还原文件, 最后删账本。
-_reset_config_abort_locked() {   # <stage> <nodes_moved> <had_config>
-    local stage="$1" journal
+# 同步失败和启动恢复共用相同顺序。只重放已验证的规则，失败保留快照和账本。
+_reset_config_abort_locked() {   # <stage> <directory|copy|empty> [规则...]
+    local stage="$1" source="$2" journal persist=""
+    shift 2
     journal=$(_reset_journal_path)
-    if ! _reset_config_replay_hop_specs_locked "$journal"; then
-        _error "reset 回滚不完整(端口跳跃规则未全部恢复), 快照与事务日志保留供下次启动重试: $stage"
+    [ ! -d "$stage/iptables" ] || persist="$stage/iptables"
+    if ! _hy2_restore_hop_rules_checked "$persist" "$@"; then
+        _error "端口跳跃规则未全部恢复, 保留 reset 事务日志供重试"
         return 1
     fi
-    if ! _reset_config_snapshot_restore "$@"; then
+    if ! _reset_config_snapshot_restore "$stage" "$source"; then
         _error "reset 回滚不完整, 快照与事务日志保留供下次启动重试: $stage"
         return 1
     fi
-    if ! rm -f "$journal" 2>/dev/null || ! _reset_fsync_required "$(dirname "$journal")"; then
-        _warn "reset 事务日志清理未能持久化, 下次启动会自动收敛"
-        return 1
-    fi
-    _warn "已回滚, 重置未生效: 配置与节点数据均保持原样"
+    # 先撤销 prepared 的恢复权再清快照，否则中断的 rm 会让下次启动重放残缺副本。
+    rm -f "$journal" && _reset_fsync_required "$DEPLOY_DIR" || return 1
+    rm -rf "$stage" || _warn "已恢复，残留快照将在下次启动时清理: $stage"
+    _warn "已回滚到重置前的配置与节点"
     return 0
 }
 
-# 运行态收敛后 durable 写 runtime_verified 才清理；写失败保留 committed，清理失败保留 runtime_verified。
-_reset_config_commit_finish_locked() {   # <journal> <snapshot> <had_json> <specs_json>
-    if ! _reset_journal_write "$1" "$2" "runtime_verified" "$3" "$4"; then
-        _warn "运行态已收敛, 但 runtime_verified 账本写入失败; 已保留 committed 账本与快照, 下次启动重试收敛"
+# 运行态通过核验且 runtime_verified 已落盘后才清理快照。
+_reset_config_commit_finish_locked() {   # <journal> <snapshot>
+    if ! _reset_journal_write "$1" "$2" "runtime_verified"; then
+        _warn "无法确认 runtime_verified 账本已持久化，已保留快照供下次启动恢复"
         return 1
     fi
+    _reset_config_cleanup_locked "$1" "$2"
+}
+
+_reset_config_cleanup_locked() {   # <journal> <snapshot>
     if ! rm -rf "$2" 2>/dev/null || [ -e "$2" ]; then
         _warn "重置已应用且运行态已收敛, 但旧快照清理失败(下次启动会重试): $2"
         return 0
@@ -816,15 +780,15 @@ _reset_config_commit_finish_locked() {   # <journal> <snapshot> <had_json> <spec
     return 0
 }
 
-# 恢复同样按 install → config 取锁；无 journal/快照时纯读返回，避免无谓争用。
+# 恢复同样按 install → config → core 取锁；无 journal/快照时纯读返回，避免无谓争用。
 _reset_config_recover() {
     local journal; journal=$(_reset_journal_path)
     [ -e "$journal" ] || [ -e "$(_reset_snapshot_path)" ] || _reset_journal_quarantine_exists "$journal" || return 0
-    _with_deploy_install_lock _with_config_lock _reset_config_recover_locked
+    _with_deploy_install_lock _with_config_lock _with_core_lock _reset_config_recover_locked
 }
 
 _reset_config_recover_locked() {
-    local journal snapshot phase had_config nodes_moved=0
+    local journal snapshot phase
     journal=$(_reset_journal_path)
     snapshot=$(_reset_snapshot_path)
     if _reset_journal_quarantine_exists "$journal"; then
@@ -841,77 +805,36 @@ _reset_config_recover_locked() {
         _warn "jq 不可用, 无法解析 reset 事务日志, 已跳过恢复(现场保留): $journal"
         return 1
     fi
-    if ! jq -e . "$journal" >/dev/null 2>&1; then
-        _reset_journal_quarantine "$journal" "无法解析"
+    # 旧账本有 had_config，新账本用目录改名恢复。记录顺序决定规则回补顺序。
+    local record fields=()
+    if ! record=$(jq -ser --arg snap "$snapshot" --arg rule "$XD_HY2_HOP_RULE" '
+        select(length == 1) | .[0]
+        | select(.snapshot == $snap and
+                 (.phase == "prepared" or .phase == "committed" or .phase == "runtime_verified") and
+                 (.version == 2 or (has("version") == false and (.had_config | type == "boolean"))) and
+                 (.hop_specs | type == "array") and
+                 all(.hop_specs[]; type == "string" and (test("[\\r\\n\\x00]") | not) and
+                     test("\\A[46](:[1-9][0-9]*)? ") and (sub("^[^ ]+ "; "") | test($rule))))
+        | .phase, (if .version == 2 then "directory" elif .had_config then "copy" else "empty" end), .hop_specs[]
+    ' "$journal" 2>/dev/null); then
+        _reset_journal_quarantine "$journal" "格式非法"
         return 1
     fi
-    phase=$(jq -r '.phase // empty' "$journal" 2>/dev/null)
-    if [ "$(jq -r '.snapshot // empty' "$journal" 2>/dev/null)" != "$snapshot" ] || \
-       { [ "$phase" != "prepared" ] && [ "$phase" != "committed" ] && [ "$phase" != "runtime_verified" ]; }; then
-        _reset_journal_quarantine "$journal" "schema 非法"
-        return 1
-    fi
-    # had_config 必须 boolean，hop_specs 必须 array；非法隔离保留证据，不猜默认值。
-    if ! jq -e '(.had_config | type) == "boolean"' "$journal" >/dev/null 2>&1; then
-        _reset_journal_quarantine "$journal" "had_config 缺失或非布尔"
-        return 1
-    fi
-    had_config=$(jq -r 'if .had_config then 1 else 0 end' "$journal" 2>/dev/null)
-    # hop_specs 为回放参数，仅接受同源双栈 PREROUTING 项，非法隔离保留证据。
-    if ! jq -e '((.hop_specs | type) == "array") and all(.hop_specs[]; (type == "string") and test("^[46] -A PREROUTING .*xray-deploy-hy2-hop"))' \
-        "$journal" >/dev/null 2>&1; then
-        _reset_journal_quarantine "$journal" "hop_specs 缺失/非数组/形状非法"
-        return 1
-    fi
-    if [ "$phase" = "committed" ] || [ "$phase" = "runtime_verified" ]; then
-        local had_json2 specs_json2
-        had_json2=$(jq -c '.had_config' "$journal" 2>/dev/null) || had_json2="false"
-        specs_json2=$(jq -c '.hop_specs // []' "$journal" 2>/dev/null) || specs_json2="[]"
-        # committed 先收敛运行态；runtime_verified 才可清理，见 _reset_config_commit_finish_locked。
-        if [ "$phase" = "committed" ]; then
-            if [ -x "$XRAY_BIN" ]; then
-                # 有核心却缺 verified restart 能力即失败，不伪证 runtime_verified。
-                if ! declare -F _restart_xray_verified >/dev/null 2>&1; then
-                    _error "缺少 _restart_xray_verified, 无法验证 committed reset 的运行态; 账本与快照保留"
-                    return 1
-                fi
-                if ! _restart_xray_verified; then
-                    _warn "上次 reset 已提交但运行态未收敛(Xray 重启失败), 账本保留待下次启动重试"
-                    return 1
-                fi
-                _info "上次 reset 的运行态已收敛(已按已提交配置重启)"
-            else
-                # 显式判定"没有运行态需要收敛"; 绝不靠 helper 缺失来推导这一分支。
-                _info "未安装 Xray 核心, 本次 reset 无运行态需要收敛"
+    mapfile -t fields <<< "$record"
+    phase=${fields[0]}
+    case "$phase" in
+        prepared)
+            [ -d "$snapshot" ] || { _error "重置快照缺失，已保留 prepared 账本: $snapshot"; return 1; }
+            _reset_config_abort_locked "$snapshot" "${fields[@]:1}" ;;
+        committed)
+            if [ -x "$XRAY_BIN" ] && ! _restart_xray_verified; then
+                _warn "上次 reset 已提交但 Xray 重启失败，保留账本供重试"
+                return 1
             fi
-        fi
-        # 收敛后写 runtime_verified 再清理; 写入或清理失败都保留账本供下次重试。
-        if ! _reset_config_commit_finish_locked "$journal" "$snapshot" "$had_json2" "$specs_json2"; then
-            _warn "reset 收尾未完成(runtime_verified 写入失败), 账本与快照保留: $journal"
-            return 1
-        fi
-        [ "$phase" = "runtime_verified" ] && _info "上次 reset 已收敛, 已清理残留快照"
-        return 0
-    fi
-    # (1) 先回补本次 reset 已删除的端口跳跃规则(幂等; 失败保留现场下次重试)。
-    if ! _reset_config_replay_hop_specs_locked "$journal"; then
-        _warn "上次 reset 崩溃后的回滚不完整(端口跳跃规则), 快照与 journal 保留供重试: $snapshot"
-        return 1
-    fi
-    # 再还原文件；快照已消失不重复恢复，绝不猜 lastbak。
-    if [ -d "$snapshot" ]; then
-        [ -d "$snapshot/nodes" ] && nodes_moved=1
-        if ! _reset_config_snapshot_restore "$snapshot" "$nodes_moved" "$had_config"; then
-            _warn "上次 reset 崩溃后的回滚不完整, 快照与 journal 保留供重试: $snapshot"
-            return 1
-        fi
-    fi
-    if ! rm -f "$journal" 2>/dev/null || ! _reset_fsync_required "$(dirname "$journal")"; then
-        _warn "reset journal 清理未能持久化, 下次启动会继续收敛"
-        return 1
-    fi
-    _warn "检测到上次 reset 未提交, 已回滚到重置前的配置与节点"
-    return 0
+            _reset_config_commit_finish_locked "$journal" "$snapshot" ;;
+        runtime_verified)
+            _reset_config_cleanup_locked "$journal" "$snapshot" ;;
+    esac
 }
 
 _reset_config_locked() {
@@ -919,7 +842,7 @@ _reset_config_locked() {
         _error "请先关闭用户管理，再重置节点与配置"
         return 1
     fi
-    local had_config=0 nodes_moved=0 snapshot journal had_json
+    local snapshot journal
     snapshot=$(_reset_snapshot_path)
     journal=$(_reset_journal_path)
     # 先收敛上一次崩溃的 reset(同锁内); 收敛失败(损坏/schema 非法/回滚不完整)时拒绝开新事务。
@@ -927,132 +850,58 @@ _reset_config_locked() {
         _error "上次 reset 的残局未能收敛, 已取消本次重置(现场保留供人工检查)"
         return 1
     fi
-    if _config_present; then
-        had_config=1
-        # 重置会清空节点；备份失败必须在删除前中止。
-        if ! _backup_config; then
-            _error "配置备份失败(磁盘空间/IO?), 已取消重置以保护现有数据"
-            return 1
-        fi
-    fi
-    if [ "$had_config" -eq 1 ]; then had_json=true; else had_json=false; fi
-    # 恢复源与账本先落盘, 再动任何真实状态(包括 iptables): 崩溃时才有据可回滚。
-    # 区分"残留快照"与"mkdir 失败": 上一次已提交但清理失败的残留快照不应永久阻断重置,
-    # 收敛路径(_reset_config_recover_locked)已在前面成功执行, 此时残留即为可安全清理的孤儿。
-    if [ -e "$snapshot" ]; then
-        if ! rm -rf "$snapshot" 2>/dev/null || [ -e "$snapshot" ]; then
-            _error "存在无法清理的残留 reset 快照目录, 已取消重置: $snapshot"
-            return 1
-        fi
-    fi
-    if ! mkdir "$snapshot" 2>/dev/null; then
-        _error "无法创建 reset 恢复快照目录, 已取消重置以保护现有数据"
+    _txn_allow_config_write || return 1
+    # 默认路由需要两份 Geo 数据。提交后只会重试新配置，必须在清空节点前发现缺件。
+    if [[ -x $XRAY_BIN && ( ! -s $ASSET_DIR/geosite.dat || ! -s $ASSET_DIR/geoip.dat ) ]]; then
+        _error "默认路由需要 geosite.dat 和 geoip.dat，请先在 Geo 数据管理中更新。已取消重置"
         return 1
     fi
-    if ! _reset_fsync_required "$snapshot" || ! _reset_fsync_required "$(dirname "$snapshot")"; then
-        _error "reset 恢复快照目录未能持久化, 已取消重置"
-        rm -rf "$snapshot" 2>/dev/null
+    if _config_present && ! _backup_config reset; then
+        _error "配置备份失败，已取消重置"
         return 1
     fi
-    if [ "$had_config" -eq 1 ]; then
-        # config 副本是比 lastbak 更可靠的恢复源(lastbak 会被后续任何配置事务覆盖)。
-        if ! mkdir -p "$snapshot/confs" 2>/dev/null || ! cp -f "$CONFIG_DIR"/*.json "$snapshot/confs"/ 2>/dev/null \
-           || ! ls -1 "$snapshot/confs"/*.json >/dev/null 2>&1; then
-            _error "无法保存重置前的配置快照, 已取消重置以保护现有数据"
-            rm -rf "$snapshot" 2>/dev/null
-            return 1
-        fi
-        if ! _reset_fsync_required "$snapshot/confs"; then
-            _error "reset 配置快照未能持久化, 已取消重置"
-            rm -rf "$snapshot" 2>/dev/null
-            return 1
-        fi
-    fi
-    if ! _reset_fsync_required "$snapshot" || ! _reset_fsync_required "$(dirname "$snapshot")"; then
-        _error "reset 快照目录内容未能持久化, 已取消重置"
-        rm -rf "$snapshot" 2>/dev/null
+    local hop_specs specs=() persist f failure=''
+    if ! hop_specs=$(_hy2_hop_cleanup_candidates); then
+        _error "无法枚举待清理的端口跳跃规则，已取消重置"
         return 1
     fi
-    # hop 候选先入 journal 再清理；枚举失败拒绝，空数组只表示确认无候选。
-    local specs_json="[]" hop_specs="" cand_rc=0
-    if ! declare -F _hy2_hop_cleanup_candidates >/dev/null 2>&1 \
-       || ! declare -F _hy2_cleanup_all_hops >/dev/null 2>&1; then
-        _error "缺少端口跳跃清理助手, 拒绝在无账本保护下执行重置"
-        _tip "请执行 install.sh --update 同步全部模块后重试"
-        rm -rf "$snapshot" 2>/dev/null
+    [ -z "$hop_specs" ] || mapfile -t specs <<< "$hop_specs"
+    # 残留快照已由恢复入口清理。快照和账本落盘前不改动任何规则或配置。
+    mkdir -m 700 "$snapshot" || { _error "无法创建重置快照: $snapshot"; return 1; }
+    persist=$(_hy2_snapshot_persist_files "$snapshot") || {
+        _error "无法备份 iptables 持久化文件，已取消重置"
+        return 1
+    }
+    if [ -n "$persist" ]; then
+        for f in "$persist"/* "$persist"; do _reset_fsync_required "$f" || return 1; done
+    fi
+    _reset_fsync_required "$snapshot" && _reset_fsync_required "$DEPLOY_DIR" || return 1
+    if ! _reset_journal_write "$journal" "$snapshot" prepared "$hop_specs"; then
+        _error "无法写入重置账本，已取消重置"
         return 1
     fi
-    hop_specs=$(_hy2_hop_cleanup_candidates 2>/dev/null) || cand_rc=$?
-    if [ "$cand_rc" -ne 0 ]; then
-        _error "无法枚举待清理的端口跳跃规则(恢复源获取失败), 已取消重置以保护 metadata/runtime 一致性"
-        rm -rf "$snapshot" 2>/dev/null
-        return 1
+    # 两个目录都在部署树内。失败时按快照中实际存在的原目录恢复，不再复制 JSON。
+    if ! _hy2_clear_hop_rules "${specs[@]}"; then
+        failure="端口跳跃规则清理失败"
+    elif [ -d "$NODES_DIR" ] && { ! mv "$NODES_DIR" "$snapshot/nodes" ||
+         ! _reset_fsync_rename "$NODES_DIR" "$snapshot/nodes" ||
+         ! mkdir -m 700 "$NODES_DIR" || ! _reset_fsync_required "$NODES_DIR" ||
+         ! _reset_fsync_required "$DEPLOY_DIR"; }; then
+        failure="节点目录重建或持久化失败"
+    elif [ -d "$CONFIG_DIR" ] && { ! mv "$CONFIG_DIR" "$snapshot/original" ||
+         ! _reset_fsync_rename "$CONFIG_DIR" "$snapshot/original"; }; then
+        failure="无法保留原配置目录"
+    elif ! _init_config_if_empty || ! _reset_sync_config "$CONFIG_DIR" ||
+         ! _reset_fsync_required "$DEPLOY_DIR"; then
+        failure="配置重建或持久化失败"
     fi
-    if [ -n "$hop_specs" ]; then
-        if ! specs_json=$(printf '%s\n' "$hop_specs" | jq -R -s 'split("\n") | map(select(length > 0)) | unique' 2>/dev/null); then
-            _error "无法序列化端口跳跃恢复源, 已取消重置以保护 metadata/runtime 一致性"
-            rm -rf "$snapshot" 2>/dev/null
-            return 1
-        fi
-    fi
-    if ! _reset_journal_write "$journal" "$snapshot" "prepared" "$had_json" "$specs_json"; then
-        _error "无法写入 reset 事务日志(磁盘空间/权限?), 已取消重置以保护现有数据"
-        rm -rf "$snapshot" 2>/dev/null
-        return 1
-    fi
-    # 先清 hop 再删 config/metadata；失败按 journal 幂等回补，见 _reset_config_abort_locked。
-    if ! _hy2_cleanup_all_hops; then
-        _error "端口跳跃规则清理失败, 正在回滚本次重置"
-        _reset_config_abort_locked "$snapshot" 0 "$had_config"
-        return 1
-    fi
-    if [ -d "$NODES_DIR" ]; then
-        # mv 成功才置 nodes_moved，失败不可恢复不存在的副本。
-        if ! mv "$NODES_DIR" "$snapshot/nodes" 2>/dev/null; then
-            _error "无法准备节点 metadata 恢复快照, 已取消重置以保护现有数据"
-            _reset_config_abort_locked "$snapshot" 0 "$had_config"
-            return 1
-        fi
-        nodes_moved=1
-        if ! _reset_fsync_rename "$NODES_DIR" "$snapshot/nodes"; then
-            _error "节点 metadata 快照移动未能持久化, 正在恢复重置前的快照"
-            _reset_config_abort_locked "$snapshot" 1 "$had_config"
-            return 1
-        fi
-        if ! mkdir -p "$NODES_DIR" 2>/dev/null; then
-            _error "无法重建节点 metadata 目录, 正在恢复重置前的快照"
-            _reset_config_abort_locked "$snapshot" 1 "$had_config"
-            return 1
-        fi
-        if ! _reset_fsync_required "$NODES_DIR" || ! _reset_fsync_required "$(dirname "$NODES_DIR")"; then
-            _error "新建节点 metadata 目录未能持久化, 正在恢复重置前的快照"
-            _reset_config_abort_locked "$snapshot" 1 "$had_config"
-            return 1
-        fi
-    fi
-    # 清 confs 后重建；失败从事务快照回滚，不完整保留 journal。
-    if ! rm -rf "$CONFIG_DIR" 2>/dev/null; then
-        _error "无法删除旧配置目录, 已取消重置以保护现有数据"
-        _reset_config_abort_locked "$snapshot" "$nodes_moved" "$had_config"
-        return 1
-    fi
-    if ! _reset_fsync_required "$DEPLOY_DIR"; then
-        _error "旧配置目录删除未能持久化, 正在恢复重置前的快照"
-        _reset_config_abort_locked "$snapshot" "$nodes_moved" "$had_config"
-        return 1
-    fi
-    if ! _init_config_if_empty; then
-        _error "重建默认配置失败(只读/磁盘空间/jq 异常?), 正在回滚到重置前的配置"
-        _reset_config_abort_locked "$snapshot" "$nodes_moved" "$had_config"
-        return 1
-    fi
-    if ! _reset_fsync_required "$CONFIG_DIR" || ! _reset_fsync_required "$DEPLOY_DIR"; then
-        _error "新配置未能持久化, 正在恢复重置前的快照"
-        _reset_config_abort_locked "$snapshot" "$nodes_moved" "$had_config"
+    if [ -n "$failure" ]; then
+        _error "$failure，正在回滚重置"
+        _reset_config_abort_locked "$snapshot" directory "${specs[@]}"
         return 1
     fi
     # committed durable 后不回滚；恢复先收敛运行态，再进入清理。
-    if ! _reset_journal_write "$journal" "$snapshot" "committed" "$had_json" "$specs_json"; then
+    if ! _reset_journal_write "$journal" "$snapshot" committed; then
         _error "无法确认 reset committed 阶段已持久化; 保留 journal 与快照, 停止后续清理"
         return 1
     fi
@@ -1064,11 +913,7 @@ _reset_config_locked() {
         fi
         _tip "xray 已使用新配置重启"
     fi
-    if ! _reset_config_commit_finish_locked "$journal" "$snapshot" "$had_json" "$specs_json"; then
-        # 运行态已收敛但账本未能推进: 保留 committed 账本与快照, 下次启动幂等重试。
-        _warn "重置已应用且运行态已收敛, 但事务收尾未完成(runtime_verified 写入失败); 现场已保留"
-        return 1
-    fi
+    _reset_config_commit_finish_locked "$journal" "$snapshot" || return 1
     _success "配置已重置(含 routing 规则), 节点已清空"
 }
 

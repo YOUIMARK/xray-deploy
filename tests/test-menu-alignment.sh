@@ -204,16 +204,10 @@ trap 'rm -rf "${TMP:?}"' EXIT
         _config_write_merged '{"version":{"min":"26.4.25","max":""},"inbounds":[]}' >/dev/null 2>&1 || return 1
         local snapshot="$dir/.reset-snapshot"
         mkdir -p "$snapshot"
-        _reset_config_recover_locked() { return 0; }
-        _backup_config() { return 0; }
-        _with_config_lock() { "$@"; }
-        _with_deploy_install_lock() { "$@"; }
-        _reset_fsync_required() { return 0; }
-        _reset_fsync_rename() { return 0; }
-        _hy2_hop_cleanup_candidates() { return 0; }
-        _hy2_cleanup_all_hops() { return 0; }
+        HY2_IPTABLES_DIR="$dir/iptables" HY2_INITD_DIR="$dir/init" HY2_CONF_DIR="$dir/conf"
+        _txn_allow_config_write() { return 0; }
+        _hy2_clear_hop_rules() { return 0; }
         _init_config_if_empty() { _config_write_merged '{"version":{"min":"26.4.25","max":""},"inbounds":[]}' >/dev/null 2>&1; }
-        _restart_xray_verified() { return 0; }
         _reset_config_locked >/dev/null 2>&1 || return 1
         [ ! -e "$snapshot" ]
     )

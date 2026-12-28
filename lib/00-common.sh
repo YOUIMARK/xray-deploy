@@ -42,6 +42,15 @@ _deploy_lock_root() {
 # 菜单重置和后台配置写入共用同一事务闸门。
 _reset_journal_path() { printf '%s' "$DEPLOY_DIR/.reset-journal.json"; }
 
+_reset_journal_quarantine_exists() {
+    local journal="$1" bad
+    [ -e "${journal}.corrupt" ] && return 0
+    for bad in "${journal}.corrupt."*; do
+        [ -e "$bad" ] && return 0
+    done
+    return 1
+}
+
 export CMD_NAME="xd"                            # 快捷命令名(用户确认)
 
 # GitHub 资产
@@ -78,23 +87,6 @@ readonly XRAY_DEFAULT_DNS_JSON='{
     "tag": "dns_inbound",
     "useSystemHosts": false
   }'
-# 合并 JSON 对象数组(唯一真相): 后者覆盖前者同名顶层键。
-readonly JQ_MERGE_OBJECTS='reduce .[] as $o ({}; reduce ($o | to_entries[]) as $e (.; .[$e.key] = $e.value))'
-# 正常路径一次 jq 完成"类型/重复字段校验 + 合并"; 失败时再走 _config_layout_valid
-# 产出具体诊断, 避免每次配置读取都固定启动两个 jq。
-readonly JQ_MERGE_VALIDATED_OBJECTS='
-  if ((map(type) | all(. == "object")) | not) then
-    error("配置片段必须是 object")
-  else
-    (map(keys) | add // []) as $keys
-    | ($keys | group_by(.) | map(select(length > 1) | .[0])) as $dups
-    | if ($dups | length) > 0 then
-        error("配置片段含重复顶层字段")
-      else
-        '"$JQ_MERGE_OBJECTS"'
-      end
-  end'
-
 # ---------------------------------------------------------------------------
 # 默认 routing 规则集(唯一真相): _init_config_if_empty(20-xray-core) 与
 # _route_restore_default_rules(30-geo) 共用, **绝不允许任一侧另写一份**。
@@ -513,7 +505,7 @@ _fsync_path() {   # <path>
 # ---------------------------------------------------------------------------
 # 原子写 JSON: 临时文件写 + 校验 + fsync + mv + 目录 fsync(配合 xray -test)
 # 用法: _atomic_write_json <目标文件> <内容> [预期的原文件内容]
-# 事务账本(phase barrier)、config 与节点元数据的**唯一**提交点, 持久化屏障只加这里。
+# 用于事务账本、节点元数据和单文件修改。整套配置由 _config_publish 发布。
 # ---------------------------------------------------------------------------
 _atomic_write_json() {
     local target="$1" content="$2" tmp
@@ -578,32 +570,6 @@ _meta_update() {
 # 多文件配置(confs 目录): 一个顶层字段一个文件, 文件名固定。
 # 管理器仅管理 *.json 的一字段一文件布局; Xray confdir 本身也支持 *.jsonc。
 # ---------------------------------------------------------------------------
-_conf_file_for_field() {   # <顶层字段> → <文件名>
-    case "$1" in
-        env) printf '01_env.json' ;;
-        log) printf '02_log.json' ;;
-        api) printf '03_api.json' ;;
-        dns) printf '04_dns.json' ;;
-        routing) printf '05_routing.json' ;;
-        policy) printf '06_policy.json' ;;
-        inbounds) printf '07_inbounds.json' ;;
-        outbounds) printf '08_outbounds.json' ;;
-        stats) printf '09_stats.json' ;;
-        fakedns) printf '10_fakedns.json' ;;
-        metrics) printf '11_metrics.json' ;;
-        observatory) printf '12_observatory.json' ;;
-        burstObservatory) printf '13_burstObservatory.json' ;;
-        geodata) printf '14_geodata.json' ;;
-        version) printf '15_version.json' ;;
-        *)
-            case "$1" in
-                */*|*\\*|*$'\n'*|*$'\r'*) return 1 ;;
-            esac
-            printf '99_%s.json' "$1"
-            ;;
-    esac
-}
-
 # confs 里是否至少有一个非空配置文件。空目录会让 xray 转去读 STDIN 并以晦涩错误失败,
 # 故所有"配置是否存在"的守卫都走这里。
 _config_present() {
@@ -614,107 +580,135 @@ _config_present() {
     return 1
 }
 
-# 管理器只支持每个顶层字段一份片段; 重复字段使用核心的另一套合并语义, 不可覆盖回写。
-_config_layout_valid() {
-    local dir="${1:-$CONFIG_DIR}" repair="${2:-}" f dups
-    local -a files=() good=()
-    for f in "$dir"/*.json; do
-        [ -f "$f" ] && [ -s "$f" ] && files+=("$f")
-    done
-    [ "${#files[@]}" -gt 0 ] || return 0
-    # 一次 jq 读完所有片段: 校验 object 并找出跨片段重复的顶层字段。
-    if dups=$(jq -s 'map(if type == "object" then keys else error("配置片段必须是 object") end) | add | group_by(.) | map(select(length > 1) | .[0])' "${files[@]}" 2>/dev/null); then
-        [ "$dups" = '[]' ] && return 0
-        _error "配置片段含重复顶层字段, 拒绝修改: $dir"
-        return 1
-    fi
-    # 仅失败路径逐文件定位; 完整快照回写允许替换损坏片段, 正常读取仍须拒绝。
-    for f in "${files[@]}"; do
-        if jq -e 'type == "object"' "$f" >/dev/null 2>&1; then good+=("$f"); continue; fi
-        [ "$repair" = repair ] || { _error "配置片段无法解析: $f"; return 1; }
-    done
-    [ "${#good[@]}" -gt 0 ] || return 0
-    dups=$(jq -s 'map(keys) | add | group_by(.) | map(select(length > 1) | .[0])' "${good[@]}") || return 1
-    [ "$dups" = '[]' ] || { _error "配置片段含重复顶层字段, 拒绝修改: $dir"; return 1; }
-    return 0
+# 一次读取每个片段。jq 默认会跳过空文件、把连续对象当成多份输入，
+# 所以既要检查文件名是否重复，也要核对实际读到的文件数。
+_config_merge_files() {
+    jq -n --argjson count "$#" '
+        reduce inputs as $part ({config:{}, files:0};
+            . as $state |
+            if ($part|type) != "object" or .last == input_filename then
+                error("配置片段必须是单个 JSON 对象: " + input_filename)
+            elif any($part | keys_unsorted[]; . as $k | $state.config | has($k)) then
+                error("配置片段含重复顶层字段: " + input_filename)
+            else
+                .config += $part | .last = input_filename | .files += 1
+            end)
+        | if .files == $count then .config else error("配置片段为空或读取失败") end
+    ' "$@"
 }
 
-# 合并视图(空 confs 输出 {}): 正常路径一次 jq 完成校验+合并; 失败才逐文件诊断。
 _config_merged() {
-    local files=()
-    local f
+    local f files=()
     for f in "$CONFIG_DIR"/*.json; do
-        [ -f "$f" ] && [ -s "$f" ] && files+=("$f")
+        [ -f "$f" ] && files+=("$f")
     done
-    if [ "${#files[@]}" -eq 0 ]; then
-        printf '{}'
-        return 0
-    fi
-    local merged
-    if merged=$(jq -s "$JQ_MERGE_VALIDATED_OBJECTS" "${files[@]}" 2>/dev/null); then
-        printf '%s' "$merged"
-        return 0
-    fi
-    # 失败时才逐文件定位; 正常路径只启动一次 jq。
-    _config_layout_valid || return 1
-    jq -s "$JQ_MERGE_OBJECTS" "${files[@]}"
+    if [ "${#files[@]}" -eq 0 ]; then printf '{}'; return 0; fi
+    _config_merge_files "${files[@]}"
+}
+
+# 完整覆盖允许修复损坏的片段，仍拒绝覆盖多个有效片段共同定义的字段。
+_config_layout_valid() {
+    local dir="${1:-$CONFIG_DIR}" f good=()
+    if [ "${2:-}" != repair ]; then CONFIG_DIR="$dir" _config_merged >/dev/null; return; fi
+    CONFIG_DIR="$dir" _config_merged >/dev/null 2>&1 && return 0
+    for f in "$dir"/*.json; do
+        [ -f "$f" ] && jq -se 'length == 1 and (.[0]|type == "object")' "$f" >/dev/null 2>&1 && good+=("$f")
+    done
+    [ "${#good[@]}" -eq 0 ] || _config_merge_files "${good[@]}" >/dev/null
 }
 
 # 在合并视图上跑 jq: 参数与 jq 完全一致(jq 选项在前, filter 在最后), 输入改为合并后的配置。
 # 用法: _config_jq [-r] [--arg k v ...] '<filter>'
 _config_jq() {
     [ "$#" -ge 1 ] || return 1
-    local filter="${!#}" opts=() merged
-    [ "$#" -gt 1 ] && opts=("${@:1:$#-1}")
-    # 先检查合并返回码再调用 jq; 无 pipefail 的管道会掩盖读取失败并误判为空配置。
+    local merged
     merged=$(_config_merged) || return 1
-    if [ "${#opts[@]}" -gt 0 ]; then
-        printf '%s' "$merged" | jq "${opts[@]}" "$filter"
-    else
-        printf '%s' "$merged" | jq "$filter"
-    fi
+    jq "$@" <<< "$merged"
 }
 
-# 把一份完整配置拆回 confs(每字段一个文件, 文件内容是 `{"<字段>": <值>}` 的合法配置片段),
-# 并删除内容里已不存在的字段所对应的文件(例如 del(.geodata) 必须真的让 14_geodata.json 消失)。
-# 第二个参数可指定目标目录(把候选配置写进独立目录做 xray -test 预检, 见 tests/verify-configs.sh)。
-_config_write_merged() {   # <完整配置 JSON> [目标目录]
-    local content="$1" dir="${2:-$CONFIG_DIR}"
-    [ -n "$content" ] || return 1
-    # 顶层字段名会进入文件名, 必须在任何写入前整体校验, 避免 ../ 之类的路径穿越
-    # 造成部分片段已替换、后续片段才失败的半写入。
-    if ! printf '%s' "$content" | jq -se '
-        length == 1 and (.[0] | type == "object"
-            and (keys | all(.[]; test("\\A[A-Za-z0-9_.-]+\\z"))))
-    ' >/dev/null 2>&1; then
-        _error "配置必须是单个 JSON 对象, 顶层字段名仅允许字母/数字/._-"
-        return 1
-    fi
-    _config_layout_valid "$dir" repair || return 1
-    mkdir -p "$dir" || return 1
-    local k v f split rc=0 written=$'\n'
-    split=$(mktemp) || return 1
-    if ! printf '%s' "$content" | jq -j 'to_entries[] | "\(.key)\u0000\(.value | tojson)\u0000"' > "$split"; then
-        rm -f "$split"
-        return 1
-    fi
-    while IFS= read -r -d '' k && IFS= read -r -d '' v; do
-        f=$(_conf_file_for_field "$k") || { rc=1; break; }
-        v=$(printf '%s' "$v" | jq --arg k "$k" '{($k): .}') || { rc=1; break; }
-        _atomic_write_json "$dir/$f" "$v" || { rc=1; break; }
-        written="${written}${f}"$'\n'
-    done < "$split"
-    rm -f "$split"
-    [ "$rc" -eq 0 ] || return 1
-    local old
-    for old in "$dir"/*.json; do
-        [ -f "$old" ] || continue
-        if ! grep -qxF "$(basename "$old")" <<< "$written"; then
-            rm -f "$old" || return 1
+# 只发布变动片段。替换前用同一文件系统的硬链接保留原件，删除则移入
+# old/，任一步失败都能撤销已完成的操作，不依赖当前目录还能合并。
+_config_publish() {
+    local stage="$1" dir="$2" f name rc=0 applied=()
+    local incoming=() stale=() unchanged=()
+    for f in "$stage"/*.json; do
+        [ -f "$f" ] || continue
+        name=${f##*/}
+        [ ! -d "$dir/$name" ] || { _error "配置目标是目录: $dir/$name"; return 1; }
+        if [[ ! -L "$dir/$name" && -f "$dir/$name" ]] && cmp -s "$f" "$dir/$name"; then
+            unchanged+=("$dir/$name")
+        else
+            incoming+=("$name")
         fi
     done
-    return 0
+    for f in "$dir"/*.json; do
+        [ -f "$f" ] || continue
+        name=${f##*/}
+        [ -f "$stage/$name" ] || stale+=("$name")
+    done
+    # 内容未变也要收紧手工编辑后可能放宽的权限，保留 inode 与修改时间。
+    if [ "${#unchanged[@]}" -gt 0 ]; then chmod 600 "${unchanged[@]}" || return 1; fi
+    (( ${#incoming[@]} + ${#stale[@]} )) || return 0
+    mkdir "$stage/old" || return 1
+    for name in "${incoming[@]}"; do
+        if [[ -e "$dir/$name" || -L "$dir/$name" ]]; then
+            ln "$dir/$name" "$stage/old/$name" || return 1
+        fi
+        _fsync_path "$stage/$name" || return 1
+    done
+    for name in "${incoming[@]}" "${stale[@]}"; do
+        if [ -f "$stage/$name" ]; then
+            mv -f "$stage/$name" "$dir/$name" || rc=1
+        else
+            mv -f "$dir/$name" "$stage/old/$name" || rc=1
+        fi
+        [ "$rc" -eq 0 ] || break
+        applied+=("$name")
+    done
+    if [ "$rc" -eq 0 ] && _fsync_path "$dir"; then return 0; fi
+    for name in "${applied[@]}"; do
+        if [[ -e "$stage/old/$name" || -L "$stage/old/$name" ]]; then
+            if ! mv -f "$stage/old/$name" "$dir/$name"; then
+                trap - EXIT
+                _error "还原配置片段失败，原件保留在 $stage/old/$name"
+            fi
+        else
+            rm -f "$dir/$name" || _error "撤销新增片段失败: $name"
+        fi
+    done
+    _fsync_path "$dir"
+    return 1
 }
+
+# 一次 jq 校验并生成带顶层包装的缩进片段。先写完候选目录，再发布。
+_config_write_merged() (
+    local dir="${2:-$CONFIG_DIR}" stage name value
+    umask 077
+    [ -d "$dir" ] || mkdir -p "$dir" || return 1
+    stage=$(mktemp -d "$dir/.write.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    jq -j -s '
+        if length != 1 or (.[0]|type) != "object" or
+           (.[0] | keys | any(test("\\A[A-Za-z0-9_.-]+\\z") | not))
+        then error("配置必须是单个 JSON 对象, 顶层字段名仅允许字母/数字/._-") else . end
+        | ["env","log","api","dns","routing","policy","inbounds","outbounds","stats",
+           "fakedns","metrics","observatory","burstObservatory","geodata","version"] as $order
+        | (.[0] | to_entries[] | .key as $k | ($order | index($k)) as $i
+           | (if $i == null then "99" else ("0" + (($i+1)|tostring))[-2:] end),
+             "_", $k, ".json\u0000", {($k):.value}, "\u0000"), "\u0000"
+    ' <<< "$1" > "$stage/split" || return 1
+    _config_layout_valid "$dir" repair || return 1
+    # 空文件名标记完整输出，截断的拆分结果不能触发删除。
+    while IFS= read -r -d '' name; do
+        if [ -z "$name" ]; then
+            _config_publish "$stage" "$dir"
+            return
+        fi
+        IFS= read -r -d '' value || return 1
+        printf '%s' "$value" > "$stage/$name" || return 1
+    done < "$stage/split"
+    return 1
+)
 
 # ---------------------------------------------------------------------------
 # 确保部署目录结构存在
@@ -853,32 +847,33 @@ _crontab_has_marker() {
 }
 
 # ---------------------------------------------------------------------------
-# 配置备份/回滚(写 confs 前调用)。备份单位是**整个 confs 目录**。
+# 配置备份/回滚只处理 confs 里的 *.json。
 # ---------------------------------------------------------------------------
-# 备份须至少一份非空 *.json; 文件存在不等于内容可用于恢复。
-_backup_config_has_bytes() {
-    local f
-    for f in "$1"/*.json; do [ -f "$f" ] && [ -s "$f" ] && return 0; done
-    return 1
-}
-
 _backup_config() {
-    _config_present || return 0
+    # 空目录没有本次恢复源，不能把旧 lastbak 当成本次备份。
+    _config_present || return 1
     mkdir -p "$BACKUP_DIR" || return 1
     local last_tmp
     # 注意: busybox/musl 的 mktemp 要求模板以 XXXXXX 结尾, 后缀必须放在 X 之前(否则 EINVAL)
     last_tmp=$(mktemp -d "${BACKUP_DIR}/confs.lastbak.XXXXXX") || return 1
     cp -f "$CONFIG_DIR"/*.json "$last_tmp"/ 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
-    # 非空判据见 _backup_config_has_bytes: 文件存在不等于内容可用于恢复。
-    _backup_config_has_bytes "$last_tmp" || { rm -rf "$last_tmp"; _error "配置备份内容为空(磁盘空间?), 备份失败"; return 1; }
     # 备份含密码/UUID/私钥: chmod 600 失败视为备份失败, 不能留下 0644 备份
     chmod 700 "$last_tmp" 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
     chmod 600 "$last_tmp"/*.json 2>/dev/null || { rm -rf "$last_tmp"; return 1; }
+    if ! _config_merge_files "$last_tmp"/*.json >/dev/null; then
+        # 重置也用于修复损坏配置，单独保留原件，不轮换可用的 lastbak。
+        if [ "${1:-}" = reset ]; then
+            _warn "配置片段无法合并，原件另存于 $last_tmp，保留原有 lastbak"
+            return 0
+        fi
+        rm -rf "$last_tmp"
+        return 1
+    fi
     # 新副本完整且权限就绪后才替换 lastbak。先把旧目录移到 .old, 失败时可回滚;
     # 直接 rm -rf 旧目录会在 mv 失败/崩溃时丢掉唯一可用备份。
     local last="$BACKUP_DIR/confs.lastbak" old="$BACKUP_DIR/confs.lastbak.old"
-    rm -rf -- "$old"
     if [ -e "$last" ]; then
+        rm -rf -- "$old" || { rm -rf -- "$last_tmp"; return 1; }
         mv -f -- "$last" "$old" 2>/dev/null || { rm -rf -- "$last_tmp"; return 1; }
     fi
     if ! mv -f -- "$last_tmp" "$last" 2>/dev/null; then
@@ -891,41 +886,28 @@ _backup_config() {
     return 0
 }
 
+# 回滚只信任本次快照。原样恢复文件名、字段顺序和数字精度，不重新拆分。
+_config_restore_from() (
+    local src="$1" stage
+    [ -d "$src" ] || return 1
+    umask 077
+    mkdir -p "$CONFIG_DIR" || return 1
+    stage=$(mktemp -d "$CONFIG_DIR/.restore.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    cp -f "$src"/*.json "$stage/" || return 1
+    chmod 600 "$stage"/*.json || return 1
+    _config_merge_files "$stage"/*.json >/dev/null || return 1
+    _config_publish "$stage" "$CONFIG_DIR"
+)
+
 _restore_config() {
     local last="$BACKUP_DIR/confs.lastbak"
-    if [ ! -d "$last" ] && [ -d "$BACKUP_DIR/confs.lastbak.old" ]; then
-        last="$BACKUP_DIR/confs.lastbak.old"
+    if [ ! -d "$last" ] && [ -d "$last.old" ]; then
+        last="$last.old"
         _warn "lastbak 缺失, 使用未完成替换前的旧备份: $last"
     fi
-    [ -d "$last" ] || return 1
-    # 逐文件回写, 先确认所有恢复片段可用, 再触碰当前配置。
-    local content f files=()
-    # 无匹配时 glob 会原样保留 pattern, 先按真实文件收集, 避免把 pattern 当成片段校验。
-    for f in "$last"/*.json; do
-        [ -f "$f" ] || continue
-        files+=("$f")
-    done
-    if [ "${#files[@]}" -eq 0 ]; then
-        _error "配置备份目录中没有 JSON 片段: $last"
-        return 1
-    fi
-    for f in "${files[@]}"; do
-        if ! jq -e -s 'length == 1 and (.[0] | type == "object")' "$f" >/dev/null 2>&1; then
-            _error "备份片段为空或无法解析: $f"
-            return 1
-        fi
-    done
-    content=$(jq -s "$JQ_MERGE_OBJECTS" "${files[@]}") || {
-        _error "读取备份失败($last)"
-        return 1
-    }
-    [ -n "$content" ] || { _error "读取备份失败($last)"; return 1; }
-    if ! _config_write_merged "$content"; then
-        _error "配置回滚失败($CONFIG_DIR)"
-        return 1
-    fi
+    _config_restore_from "$last" || { _error "配置回滚失败: $last"; return 1; }
     _warn "已回滚到上次配置"
-    return 0
 }
 
 # ---------------------------------------------------------------------------
