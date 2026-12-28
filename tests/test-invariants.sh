@@ -173,6 +173,34 @@ EOF
     [ "$count" -le 2 ]
 )
 
+node_lookup_is_batched() (
+    local i count=0
+    for ((i=1; i<=100; i++)); do
+        printf '{"id":"id%d","name":"节点 %d","tunnel_tag":"tun%d"}' "$i" "$i" "$i" > "$NODES_DIR/n$i.json"
+    done
+    echo '{"inbounds":[{"tag":"n1"},{"tag":"tun99"},{"tag":"extra"}]}' > "$CONFIG_DIR/in.json"
+    _adopt_single_inbound() { printf '%s\n' "$1" >> "$TMP/adopted"; }
+    jq() { printf x >> "$TMP/lookup-count"; command jq "$@"; }
+    _ensure_unique_name "节点 100" 2>/dev/null && return 1
+    _ensure_unique_name "节点 1000" || return 1
+    _node_id_taken id100 || return 1
+    _node_id_taken id1000 && return 1
+    _port_in_hop_ranges 443 && return 1
+    _auto_adopt_orphans_locked 2>/dev/null || return 1
+    [ "$(cat "$TMP/adopted")" = extra ] || return 1
+    count=$(wc -c < "$TMP/lookup-count")
+    [ "$count" -le 8 ] || return 1
+    # 第一个文件损坏时仍识别其文件名，后续完好文件继续参与查重和隧道匹配。
+    : > "$NODES_DIR/n1.json"
+    : > "$TMP/adopted"
+    _ensure_unique_name "节点 100" 2>/dev/null && return 1
+    _ensure_unique_name "全新名称" 2>/dev/null && return 1
+    _node_id_taken id100 2>/dev/null || return 1
+    _node_id_taken id-not-present 2>/dev/null || return 1
+    _auto_adopt_orphans_locked 2>/dev/null || return 1
+    [ "$(cat "$TMP/adopted")" = extra ]
+)
+
 masq_desc_rows_are_batched() (
     _config_write_merged '{"inbounds":[
         {"tag":"h1","streamSettings":{"hysteriaSettings":{"masquerade":{}}}},
@@ -214,6 +242,9 @@ check '节点批量读取与损坏文件回退' node_rows_batch_and_fallback
 
 setup_case perf
 check '100 节点查看路径不超过 2 次 jq' view_nodes_uses_single_jq_pass
+
+setup_case lookup
+check '100 节点查重、跳跃检查和启动采纳共用不超过 8 次 jq，坏文件回退不丢身份' node_lookup_is_batched
 
 setup_case masq
 check '伪装描述批量读取保持单节点语义' masq_desc_rows_are_batched

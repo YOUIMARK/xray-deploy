@@ -395,27 +395,16 @@ _ensure_iptables() {
 # 逗号列表输入允许全角/半角混用, 归一后按半角切词。
 _parse_hop_ranges() {
     local input="${1//，/,}"
+    [[ "$input" != *$'\n'* ]] || { _error "端口范围不能跨行"; return 1; }
     local result=""
     local entries
     IFS=',' read -ra entries <<< "$input"
     local all_starts=() all_ends=()
     local entry
     for entry in "${entries[@]}"; do
-        entry=$(echo "$entry" | tr -d ' ')
-        [ -z "$entry" ] && continue
-        local start end
-        if echo "$entry" | grep -q '-'; then
-            # 只接受单段 a-b; 多 '-' 会被 cut 静默丢弃多余段, 与用户意图不符, 直接拒绝。
-            if [ "$(printf '%s' "$entry" | tr -cd '-' | wc -c)" -ne 1 ]; then
-                _error "无效端口范围(只支持单段 a-b): $entry"
-                return 1
-            fi
-            start=$(echo "$entry" | cut -d'-' -f1)
-            end=$(echo "$entry" | cut -d'-' -f2)
-        else
-            start="$entry"
-            end="$entry"
-        fi
+        entry=${entry// /}
+        [ -n "$entry" ] || continue
+        local start="${entry%%-*}" end="${entry#*-}"
         if ! _validate_port "$start" || ! _validate_port "$end"; then
             _error "无效端口: $entry"
             return 1
@@ -984,36 +973,40 @@ _hy2_check_hop_rules() {
 }
 
 _hy2_restore_locked() {
-    local mode="$1" meta tag raw port parsed range created rc=0
-    local -a ports=() ranges=() args=() added=()
+    local mode="$1" meta tag raw port parsed created rows rc=0
+    local -a files=() ports=() ranges=() args=() added=()
     _txn_allow_config_write || return 1
-    # 先校验所有相关节点，再动防火墙。拒绝旧端口、孤立元数据和重叠范围。
+    # 先校验整批文件，再动防火墙。空文件、多对象或非规范字段均不能被当作未启用。
     for meta in "$NODES_DIR"/*.json; do
-        [ -f "$meta" ] || continue
-        raw=$(jq -r 'if .protocol == "hysteria2" and has("hop_ranges") then
-            .hop_ranges | if type == "string" and length > 0 then . else error("hop_ranges") end
-            else empty end' "$meta") || return 1
-        [ -n "$raw" ] || continue
-        tag=${meta##*/}; tag=${tag%.json}
-        port=$(jq -er --arg t "$tag" 'select(.tag == $t) | .port' "$meta") || return 1
+        [ -f "$meta" ] && files+=("$meta")
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    rows=$(jq -nr --argjson expected "${#files[@]}" "$XD_NODE_OBJECTS_JQ"'
+        nodes(if .protocol == "hysteria2" and has("hop_ranges") then {tag,port,hop_ranges} else null end)
+        | select(.value != null)
+        | (.key | split("/") | last) as $file | .value
+        | if (.tag | type == "string" and length > 0 and (test("[\\x00-\\x1f]") | not))
+             and (.tag + ".json" == $file) and (.port | tostring | test("^[0-9]+\\z"))
+             and (.hop_ranges | type == "string" and test("^[0-9,-]+\\z"))
+          then [.tag,.port,.hop_ranges] | join("\t")
+          else error("跳跃元数据异常: " + $file) end
+    ' "${files[@]}") || return 1
+    [ -n "$rows" ] || return 0
+    while IFS=$'\t' read -r tag port raw; do
         if ! _validate_port "$port" || ! _config_jq -e --arg t "$tag" --argjson p "$port" \
             '[.inbounds[]? | select(.tag == $t and .protocol == "hysteria" and .port == $p)] | length == 1' >/dev/null; then
             _error "节点 $tag 与 Xray 入站不一致，停止恢复端口跳跃"
             return 1
         fi
-        [[ "$raw" =~ ^[0-9,-]+$ ]] || return 1
         parsed=$(_parse_hop_ranges "$raw") || return 1
         read -ra args <<< "$parsed"
-        for range in "${args[@]}"; do
-            if _range_hits_other_udp "${range%%:*}" "${range##*:}" "$tag"; then
-                _error "节点 $tag 的跳端口 $range 与其他节点冲突"
-                return 1
-            fi
-        done
+        if _range_hits_other_udp "$tag" "$port" "${args[@]}"; then
+            _error "节点 $tag 的跳端口 $parsed 与其他节点冲突"
+            return 1
+        fi
         ports+=("$port")
         ranges+=("$parsed")
-    done
-    [ "${#ports[@]}" -gt 0 ] || return 0
+    done <<< "$rows"
     command -v iptables >/dev/null 2>&1 || { _error "缺少 iptables，无法恢复端口跳跃"; return 1; }
     if [ "$mode" != --boot ]; then
         _hy2_boot_install || { _error "端口跳跃开机恢复服务启用失败"; return 1; }
@@ -1058,9 +1051,8 @@ _hy2_hop_txn() {
 }
 
 _hy2_hop_txn_locked() {
-    # $3 为调用方位次占位(newmeta 由事务内部生成); shift 4 与调用方参数个数绑定。
-    local op="$1" meta="$2" port="$4"; shift 4
-    local created tag orig current_port current_ranges requested_ranges hopmeta newmeta range normalized rs re
+    local op="$1" meta="$2" port="$3"; shift 3
+    local created tag orig current_port current_ranges requested_ranges hopmeta newmeta normalized
     # 非 config writer 的 runtime+metadata 事务也必须遵守同一 pending guard。
     if ! declare -F _txn_allow_config_write >/dev/null 2>&1; then
         _error "缺少配置事务闸门助手; 已拒绝写入(fail-closed)"
@@ -1077,32 +1069,25 @@ _hy2_hop_txn_locked() {
         _error "节点元数据已变化, 拒绝修改端口跳跃: $meta"
         return 1
     fi
-    _hy2_hop_meta_ok "$tag" || return 1
     current_ranges=$(_read_hop_ranges "$meta") || return 1
+    if ! _config_jq -e --arg t "$tag" --argjson p "$port" \
+        '[.inbounds[]? | select(.tag == $t and .protocol == "hysteria" and .port == $p)] | length == 1' >/dev/null 2>&1; then
+        _error "config 中的节点已变化, 拒绝修改端口跳跃"
+        return 1
+    fi
     requested_ranges="$*"
     if [ "$op" = add ]; then
         [ -z "$current_ranges" ] || { _error "节点端口跳跃状态已变化, 请重新选择"; return 1; }
-        if ! _config_jq -e --arg t "$tag" --argjson p "$port" '[.inbounds[]? | select(.tag == $t and .protocol == "hysteria" and .port == $p)] | length == 1' >/dev/null 2>&1; then
-            _error "config 中的节点已变化, 拒绝启用端口跳跃"
+        if _range_hits_other_udp "$tag" "$port" "$@"; then
+            _error "端口范围 $requested_ranges 与其他节点的 UDP 端口冲突或无法核实"
             return 1
         fi
-        normalized=""
-        for range in "$@"; do
-            rs="${range%%:*}"; re="$rs"
-            [ "$range" = "$rs" ] || re="${range##*:}"
-            if [ "$rs" = "$re" ]; then normalized="${normalized:+$normalized,}$rs"
-            else normalized="${normalized:+$normalized,}$rs-$re"
-            fi
-        done
-        hopmeta=$(jq --arg r "$normalized" '.hop_ranges=$r' <<< "$orig") || return 1
+        normalized=${requested_ranges// /,}
+        hopmeta=$(jq --arg r "${normalized//:/-}" '.hop_ranges=$r' <<< "$orig") || return 1
     elif [ "$op" = remove ]; then
         [ -n "$current_ranges" ] && [ "$current_ranges" = "$requested_ranges" ] || {
             _error "节点端口跳跃范围已变化, 请重新选择"; return 1;
         }
-        if ! _config_jq -e --arg t "$tag" --argjson p "$port" '[.inbounds[]? | select(.tag == $t and .protocol == "hysteria" and .port == $p)] | length == 1' >/dev/null 2>&1; then
-            _error "config 中的节点已变化, 拒绝禁用端口跳跃"
-            return 1
-        fi
         hopmeta=$(jq "$XD_HOP_JQ_DEL_FIELDS" <<< "$orig") || return 1
     else
         _error "未知的端口跳跃事务类型: $op"
@@ -1295,11 +1280,10 @@ _hy2_hop_teardown_all() {
             continue
         fi
         # hop 范围字段存在但无法解析 → 拒绝删除该项(不当作"无 hop"跳过 teardown)
-        _hy2_hop_meta_ok "$tag" || {
+        ranges=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || {
             _HY2_HOP_SKIP+=("$tag")
             continue
         }
-        ranges=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || return 1
         [ -n "$ranges" ] || continue
         # 存在 hop 规则但 iptables 不可用 → 无法安全删除(fail-closed; 与单删一致)
         if ! command -v iptables >/dev/null 2>&1; then
@@ -1452,7 +1436,6 @@ _hy2_port_txn_locked() {
         _error "节点元数据已变化, 请重新选择端口: $tag"
         return 1
     fi
-    if ! _hy2_hop_meta_ok "$tag"; then return 1; fi
     current_ranges=$(_read_hop_ranges "$meta") || return 1
     if [ "$current_ranges" != "$ranges" ]; then
         _error "节点端口跳跃范围已变化, 请重新选择端口: $tag"
@@ -1535,77 +1518,25 @@ _read_hop_ranges_raw() {
     jq -r '.hop_ranges // empty' "$meta" 2>/dev/null
 }
 
-# iptables 使用冒号段和空格分隔形式。
-# 逐项校验所有区间, 与 _hy2_hop_meta_ok 同口径; 任一 token 非法即按读取失败返回,
-# 避免冲突判定跳过混合/越界/倒置的损坏元数据。
+# 单节点操作和跨节点冲突检查共用校验。字段缺失表示未启用，出现空值或坏区间则拒绝整批。
 _read_hop_ranges() {
-    local raw ranges tok s e ntok=0
-    raw=$(_read_hop_ranges_raw "$1") || return 1
-    [ -n "$raw" ] || return 0
-    ranges=$(printf '%s' "$raw" | tr ',' ' ' | tr '-' ':')
-    # shellcheck disable=SC2086  # 空格分隔的 range 列表需要分词
-    for tok in $ranges; do
-        ntok=$((ntok + 1))
-        if [[ "$tok" =~ ^[0-9]+$ ]]; then
-            if ! { [ "$tok" -ge 1 ] && [ "$tok" -le 65535 ]; }; then return 1; fi
-        elif [[ "$tok" =~ ^([0-9]+):([0-9]+)$ ]]; then
-            s="${BASH_REMATCH[1]}"; e="${BASH_REMATCH[2]}"
-            if ! { [ "$s" -ge 1 ] && [ "$s" -le 65535 ] &&
-                   [ "$e" -ge 1 ] && [ "$e" -le 65535 ] && [ "$s" -le "$e" ]; }; then
-                return 1
-            fi
-        else
-            return 1
-        fi
-    done
-    [ "$ntok" -gt 0 ] || return 1
-    printf '%s' "$ranges"
-}
-
-# HY2 hop metadata 校验区分无hop与损坏；损坏时拒绝破坏性操作。
-_hy2_hop_meta_ok() {
-    local tag="$1"
-    local meta="$NODES_DIR/${tag}.json"
-    if ! jq -e . "$meta" >/dev/null 2>&1; then
-        _error "节点元数据损坏, 无法安全读取: $tag"
-        return 1
-    fi
-    _read_hop_ranges_raw "$meta" >/dev/null || return 1
-    # 唯一受支持的 hop 字段; 旧字段已由 _read_hop_ranges_raw 拒绝。
-    local f="hop_ranges" v s e toks tok
-    if jq -e "has(\"$f\")" "$meta" >/dev/null 2>&1; then
-        v=$(jq -r ".$f" "$meta" 2>/dev/null)
-        if [ -z "$v" ]; then
-            _error "节点 hop 字段为空, 无法安全操作: $tag ($f)"
-            return 1
-        fi
-        toks=$(printf '%s' "$v" | tr ',' ' ' | tr '-' ':')
-        # 字段存在但无任何有效 token(",," 等 → 只剩空白) → 损坏, 不当作"无 hop"
-        local ntok=0
-        for tok in $toks; do
-            ntok=$((ntok+1))
-            if [[ "$tok" =~ ^[0-9]+$ ]]; then
-                if ! { [ "$tok" -ge 1 ] && [ "$tok" -le 65535 ]; }; then
-                    _error "节点 hop 端口越界(1-65535), 无法安全操作: $tag ($f=$tok)"
-                    return 1
-                fi
-            elif [[ "$tok" =~ ^([0-9]+):([0-9]+)$ ]]; then
-                s="${BASH_REMATCH[1]}"; e="${BASH_REMATCH[2]}"
-                if ! { [ "$s" -ge 1 ] && [ "$s" -le 65535 ] && [ "$e" -ge 1 ] && [ "$e" -le 65535 ] && [ "$s" -le "$e" ]; }; then
-                    _error "节点 hop 范围非法(start/end 或越界), 无法安全操作: $tag ($f=$tok)"
-                    return 1
-                fi
+    [ "$#" -gt 0 ] || return 0
+    jq -nr --argjson expected "$#" "$XD_NODE_OBJECTS_JQ"'
+        def ranges:
+            if has("hop_ranges") | not then []
             else
-                _error "节点 hop 范围无法解析, 无法安全操作: $tag ($f=$tok)"
-                return 1
-            fi
-        done
-        [ "$ntok" -gt 0 ] || {
-            _error "节点 hop 字段无有效范围, 无法安全操作: $tag ($f=$v)"
-            return 1
-        }
-    fi
-    return 0
+                .hop_ranges
+                | if type == "number" then tostring else . end
+                | if type != "string" or test("[^0-9,: \\t\\n-]") then error("hop_ranges") else . end
+                | gsub("-"; ":") | [scan("[^, \\t\\n]+")]
+                | if length == 0 then error("空 hop_ranges") else . end
+                | map(if test("^[0-9]+(:[0-9]+)?$") then . else error("非法端口段") end
+                    | (split(":") | map(tonumber)) as $p
+                    | if 1 <= $p[0] and $p[0] <= $p[-1] and $p[-1] <= 65535 then .
+                      else error("端口范围越界或倒置") end)
+            end;
+        [nodes(ranges) | .value[]] | join(" ")
+    ' "$@" || { _error "无法安全读取节点跳跃区间，请核对节点元数据"; return 1; }
 }
 
 # 列出所有 xray-deploy 端口跳跃规则(IPv4 + IPv6)
@@ -1756,8 +1687,9 @@ _hy2_cleanup_all_hops() {
             jq -e . "$meta" >/dev/null 2>&1 || _warn "节点元数据损坏, 跳过 hop 清理检查: $tag"
             continue
         fi
-        _hy2_hop_meta_ok "$tag" || return 1
-        if jq -e 'has("hop_ranges")' "$meta" >/dev/null 2>&1; then metadata_hop=1; fi
+        local checked_ranges
+        checked_ranges=$(_read_hop_ranges "$meta") || return 1
+        [ -z "$checked_ranges" ] || metadata_hop=1
     done
     if [ "$metadata_hop" -eq 1 ] && ! command -v iptables >/dev/null 2>&1; then
         # metadata 声明有 hop 规则但无 iptables 可精确 -D: 先实测证明 runtime 干净才继续,
@@ -1909,8 +1841,8 @@ _gen_free_tunnel_port() {
         printf '%s' "$r"
         return 0
     done
-    printf '%s' "$(_gen_random_port)"
-    return 0
+    _error "连续 20 次未找到可用的 Tunnel 端口，请重试"
+    return 1
 }
 
 # 取入站 network(模板把 network 放在 settings 下; 兼容顶层写法), 缺失时输出空。
@@ -1927,45 +1859,35 @@ _check_port_in_config() {
     _config_jq -e --argjson p "$port" '.inbounds[] | select(.port == $p)' >/dev/null 2>&1
 }
 
-# 端口落在其它节点已启用的端口跳跃区间的 UDP 段内会被 PREROUTING DNAT 静默劫持。
-# 他人元数据读失败视为占用未知, 按冲突处理(未知归属拒绝破坏性操作)。
-# 用法:_port_in_hop_ranges <port> [exclude_tag]; 0=冲突。
-_port_in_hop_ranges() {
-    local port="$1" exclude="${2:-}" f tag ranges tok s e
-    [ -d "$NODES_DIR" ] || return 1
+# 单端口与区间均按闭区间处理。只在读取整批成功后判定，读失败按冲突返回。
+_hop_conflicts() {
+    local exclude="$1" listeners="$2" f ranges candidate s e interval
+    shift 2
+    local -a files=()
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
-        tag=$(basename "$f" .json)
-        [ "$tag" = "$exclude" ] && continue
-        ranges=$(_read_hop_ranges "$f" 2>/dev/null) || {
-            _error "节点跳跃区间无法读取(元数据损坏), 无法确认端口是否被占用: $tag"
-            return 0
-        }
-        [ -n "$ranges" ] || continue
-        # shellcheck disable=SC2086  # 空格分隔的 range 列表需要分词
-        for tok in $ranges; do
-            if [[ "$tok" =~ ^([0-9]+):([0-9]+)$ ]]; then
-                s="${BASH_REMATCH[1]}"; e="${BASH_REMATCH[2]}"
-            elif [[ "$tok" =~ ^[0-9]+$ ]]; then
-                s="$tok"; e="$tok"
-            else
-                continue
-            fi
-            [ "$port" -ge "$s" ] && [ "$port" -le "$e" ] && return 0
+        [ "$f" = "$NODES_DIR/$exclude.json" ] || files+=("$f")
+    done
+    ranges=$(_read_hop_ranges "${files[@]}") || return 0
+    for candidate in "$@"; do
+        s=${candidate%%:*}; e=${candidate##*:}
+        # 两个来源均已验证为数字或冒号段。
+        for interval in $listeners $ranges; do
+            [ "${interval%%:*}" -le "$e" ] && [ "${interval##*:}" -ge "$s" ] && return 0
         done
     done
     return 1
 }
 
+_port_in_hop_ranges() { _hop_conflicts "${2:-}" "" "$1"; }
+
 # 覆盖所有 UDP 入站能力并兼容旧字段; 跳跃 DNAT 会劫持范围内所有 UDP。
 _xray_udp_port_ranges() {
-    _config_present && command -v jq >/dev/null 2>&1 || return 0
-    local s e
-    while IFS=: read -r s e; do
-        [[ "$s" =~ ^[0-9]+$ && "$e" =~ ^[0-9]+$ ]] || continue
-        printf '%s:%s\n' "$s" "$e"
-    done < <(_config_jq -r '
+    _config_present || return 0
+    _config_jq -r --arg self "${1:-}" --arg port "${2:-}" '
         .inbounds[]? | select(.port != null)
+        | select(($self != "" and .tag == $self and .protocol == "hysteria"
+                  and (.port | tostring) == $port) | not)
         | select(
             (.protocol // "") == "hysteria"
             or ((.protocol // "") == "wireguard")
@@ -1977,52 +1899,25 @@ _xray_udp_port_ranges() {
             or ((.protocol // "") == "shadowsocks"
                 and (((.settings.network // "tcp") | tostring) | test("udp")))
           )
-        | (.port | tostring) | split(",")[]
+        | (.port | tostring) | if length == 0 then error("空 UDP 监听端口") else split(",")[] end
+        | gsub("^\\s+|\\s+$"; "")
         | if test("^[0-9]+-[0-9]+$") then sub("-"; ":")
           elif test("^[0-9]+$") then "\(.):\(.)"
-          else empty end
-    ' 2>/dev/null)
+          else error("无法解析 UDP 监听端口") end
+        | (split(":") | map(tonumber)) as $p
+        | if 1 <= $p[0] and $p[0] <= $p[1] and $p[1] <= 65535 then .
+          else error("UDP 监听端口越界或倒置") end'
 }
 
-# 新跳跃区间覆盖其它 UDP 监听端口时同样会静默劫持。
-# 判据: Xray 入站按 config 事实枚举; 其它节点已启用的跳跃区间从 metadata 取
-# (区间只存在于元数据, config 看不到), 读失败按冲突处理。
-# 只看 config 会漏掉他人 hop 区间。
-# 用法:_range_hits_other_udp <start> <end> [exclude_tag]; 0=冲突。
-_range_hits_other_udp() {
-    local s="$1" e="$2" exclude="${3:-}" self_port="" p_start p_end
-    [ -n "$exclude" ] && self_port=$(jq -r '.port // empty' "$NODES_DIR/${exclude}.json" 2>/dev/null)
-    while IFS=: read -r p_start p_end; do
-        [ -n "$p_start" ] && [ -n "$p_end" ] || continue
-        [ "$p_start" -le "$e" ] && [ "$p_end" -ge "$s" ] || continue
-        # 本节点自身的监听端口允许落在自己的跳跃范围内。
-        [ -n "$self_port" ] && [ "$p_start" = "$self_port" ] && [ "$p_end" = "$self_port" ] && continue
+# 一次枚举所有 UDP 监听和其他节点的跳跃区间。只排除 tag、协议、端口均匹配的自身入站。
+_range_hits_other_udp() {  # <tag> <port> <range> ...
+    local tag="$1" port="$2" listeners
+    shift 2
+    listeners=$(_xray_udp_port_ranges "$tag" "$port") || {
+        _error "无法确认 Xray 的 UDP 监听端口，已拒绝启用跳跃"
         return 0
-    done < <(_xray_udp_port_ranges)
-    # 两条 PREROUTING DNAT 抢同一目的端口时先命中者生效, 他人已有区间必须拒绝。
-    local f tag ranges tok hs he
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        tag=$(basename "$f" .json)
-        [ "$tag" = "$exclude" ] && continue
-        ranges=$(_read_hop_ranges "$f" 2>/dev/null) || {
-            _error "节点跳跃区间无法读取(元数据损坏), 无法确认是否与本区间冲突: $tag"
-            return 0
-        }
-        [ -n "$ranges" ] || continue
-        # shellcheck disable=SC2086  # 空格分隔的 range 列表需要分词
-        for tok in $ranges; do
-            if [[ "$tok" =~ ^([0-9]+):([0-9]+)$ ]]; then
-                hs="${BASH_REMATCH[1]}"; he="${BASH_REMATCH[2]}"
-            elif [[ "$tok" =~ ^[0-9]+$ ]]; then
-                hs="$tok"; he="$tok"
-            else
-                continue
-            fi
-            [ "$hs" -le "$e" ] && [ "$he" -ge "$s" ] && return 0
-        done
-    done
-    return 1
+    }
+    _hop_conflicts "$tag" "$listeners" "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -2462,7 +2357,7 @@ _prompt_reality_ports() {  # <mode> <sni>
     echo -e "  ${YELLOW}Reality 监听端口 (客户端连接)${NC}"
     REALITY_PORT=$(_input_port tcp) || return 1
     if [ "$mode" = "tunnel" ]; then
-        REALITY_TUNNEL_PORT=$(_gen_free_tunnel_port "$REALITY_PORT")
+        REALITY_TUNNEL_PORT=$(_gen_free_tunnel_port "$REALITY_PORT") || return 1
         _info "Tunnel 监听端口: ${REALITY_TUNNEL_PORT} (转发到 ${sni}:443)"
     fi
     return 0
@@ -2548,27 +2443,55 @@ _save_node_meta() {
     return 0
 }
 
-# 节点名必须唯一且精确匹配；metadata 与分享链接按 name 展示。
-_ensure_unique_name() {
-    local name="$1" f n rc bad=0
+# 每文件恰好一个对象。只保留投影字段，避免查重时整批缓存证书和分享链接。
+XD_NODE_OBJECTS_JQ='
+    def nodes(project):
+        reduce inputs as $node ({};
+            input_filename as $file
+            | if has($file) or ($node | type) != "object" then error("节点元数据异常")
+              else .[$file] = ($node | project) end)
+        | if length != $expected then error("节点元数据缺失") else to_entries[] end;
+'
+
+# 默认一次 jq。批量失败时逐文件回退，隧道标签保留损坏文件名的占用信息，名称和 ID 查重对无法核验的批次拒绝继续。
+_node_lookup() {
+    local field="$1" value="${2:-}" f out bad=0
+    local -a files=()
     for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        n=$(jq -r '.name // empty' "$f" 2>/dev/null)
-        rc=$?
-        if [ "$rc" -ne 0 ] || [ ! -s "$f" ]; then
-            bad=$((bad+1))
-            continue
-        fi
-        [ -n "$n" ] && [ "$n" = "$name" ] && {
-            _error "节点名称已存在: ${name}, 请使用不同名称"
-            return 1
-        }
+        [ -f "$f" ] && files+=("$f")
     done
-    [ "$bad" -eq 0 ] || {
-        _warn "有 ${bad} 个节点元数据损坏/为空, 已跳过名称查重(唯一性降级为 best-effort)"
-        _tip "请人工核对 ${NODES_DIR} 并修复/删除这些文件, 否则可能出现同名节点"
-    }
-    return 0
+    [ "${#files[@]}" -gt 0 ] || return 0
+    local filter="$XD_NODE_OBJECTS_JQ"'
+        nodes((.[$field] // "") | tostring)
+        | if $field == "tunnel_tag" then
+            (.key | split("/") | last | sub("\\.json$"; "")), (.value | select(. != ""))
+          elif .value == $value and $value != "" then "taken" else empty end'
+    if out=$(jq -nr --arg field "$field" --arg value "$value" --argjson expected "${#files[@]}" \
+        "$filter" "${files[@]}" 2>/dev/null); then
+        [ -z "$out" ] || printf '%s\n' "$out"
+        return 0
+    fi
+    for f in "${files[@]}"; do
+        if ! jq -nr --arg field "$field" --arg value "$value" --argjson expected 1 "$filter" "$f" 2>/dev/null; then
+            bad=$((bad+1))
+            if [ "$field" = tunnel_tag ]; then
+                f=${f##*/}
+                printf '%s\n' "${f%.json}"
+            fi
+        fi
+    done
+    if [ "$bad" -ne 0 ]; then
+        _warn "有 $bad 个节点元数据损坏或为空，无法检查其 $field，请核对 $NODES_DIR"
+        # 隧道标签还要把损坏文件名纳入已知集合，避免自动采纳覆盖潜在的关联。
+        # 名称和 ID 查重无法从文件名恢复，必须向调用方报告核对失败。
+        [ "$field" = tunnel_tag ] || return 1
+    fi
+}
+
+_ensure_unique_name() {
+    local found
+    found=$(_node_lookup name "$1") || return 1
+    [ -z "$found" ] || { _error "节点名称已存在: $1, 请使用不同名称"; return 1; }
 }
 
 # 锁内名称占用复核: 空名跳过(由写入方保证); 冲突必须取消整个事务。
@@ -2638,16 +2561,11 @@ _node_rows() {
         [ -f "$f" ] && files+=("$f")
     done
     [ "${#files[@]}" -gt 0 ] || return 0
-    local filter='
+    local filter="$XD_NODE_OBJECTS_JQ"'
         def text:
             (if . == null then "" else tostring end)
             | gsub("\n"; " ") | gsub("\r"; " ") | gsub("\t"; " ") | gsub("\u001f"; " ");
-        # 空文件不产生输入，多个对象则会重复命中同一个文件。先检查，再按协议过滤。
-        reduce inputs as $node ({};
-            input_filename as $file
-            | if has($file) or ($node | type) != "object" then error("节点元数据异常")
-              else .[$file] = $node end)
-        | if length != $expected then error("节点元数据缺失") else to_entries[] end
+        nodes(.)
         | .key as $file | .value
         | select(
             $want == ""
@@ -2711,34 +2629,15 @@ _node_identity() {
         { if command -v cksum >/dev/null 2>&1; then cksum | awk '{print $1":"$2}'; else sha256sum | awk '{print $1}'; fi; }
 }
 
-# ---------------------------------------------------------------------------
-# 列出配置中有元数据文件的入站 tag 集合(含 tunnel_tag)
-# 输出: 每行一个 tag
-# ---------------------------------------------------------------------------
-_known_tags() {
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        basename "$f" .json
-        local ttag
-        # 损坏/不可读 metadata 显式告警, 不静默丢 tunnel_tag(否则 tunnel 成永久孤儿)
-        if ! ttag=$(jq -r '.tunnel_tag // empty' "$f" 2>/dev/null); then
-            _warn "节点元数据不可读, 无法读取 tunnel_tag: $f"
-            continue
-        fi
-        [ -n "$ttag" ] && echo "$ttag"
-    done
-}
-
-# ---------------------------------------------------------------------------
-# 节点稳定 ID: node.<16hex>；与入站 tag 解耦，列表展示与 Reality 隧道 tag 都按它区分。
-# ---------------------------------------------------------------------------
-_node_id_taken() {   # <id>; 元数据 .id 已占用返回 0
-    local id="$1" f
-    for f in "$NODES_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        [ "$(jq -r --arg id "$id" '.id // empty' "$f" 2>/dev/null)" = "$id" ] && return 0
-    done
-    return 1
+# 节点稳定 ID 与入站 tag 解耦，列表展示与 Reality 隧道 tag 都按它区分。
+_node_id_taken() {
+    local found
+    if ! found=$(_node_lookup id "$1"); then
+        # 无法完整核对时按已占用处理，防止生成或写入重复 ID。
+        _error "节点元数据损坏，无法安全检查 ID: $1"
+        return 0
+    fi
+    [ -n "$found" ]
 }
 
 _new_node_id() {
@@ -3004,25 +2903,21 @@ _auto_adopt_orphans() {
 _auto_adopt_orphans_locked() {
     _config_present || return 0
     [ -d "$NODES_DIR" ] || mkdir -p "$NODES_DIR"
-    local known_list
-    known_list=$(_known_tags)
-
-    local tags_json
-    tags_json=$(_config_jq -c '[.inbounds[]?.tag // empty]' 2>/dev/null) || {
+    local known_list tags tag
+    local -A known=()
+    local -a orphans=()
+    known_list=$(_node_lookup tunnel_tag) || return 1
+    while IFS= read -r tag; do
+        [ -z "$tag" ] || known["$tag"]=1
+    done <<< "$known_list"
+    tags=$(_config_jq -r '.inbounds[]?.tag // empty' 2>/dev/null) || {
         _warn "启动期自动采纳孤儿入站失败: 无法解析 $CONFIG_DIR"
         return 1
     }
-    [ -z "$tags_json" ] || [ "$tags_json" = "[]" ] && return 0
-
-    local orphans=()
-    local tag
     while IFS= read -r tag; do
-        [ -z "$tag" ] && continue
-        if ! grep -qxF "$tag" <<< "$known_list"; then
-            orphans+=("$tag")
-        fi
-    done <<< "$(jq -r '.[]' <<< "$tags_json" 2>/dev/null)"
-
+        [ -n "$tag" ] || continue
+        [ -n "${known[$tag]:-}" ] || orphans+=("$tag")
+    done <<< "$tags"
     [ ${#orphans[@]} -eq 0 ] && return 0
 
     local adopted=0
@@ -5248,6 +5143,23 @@ _delete_node_apply_all_locked() {
     _delete_node_apply_multi "$@"
 }
 
+# 单删与多删共用同一组实际删除的 tag，避免只清掉隧道入站却留下它的路由。
+_delete_inbounds_and_routes() {
+    local tags
+    tags=$(jq -cn --args '$ARGS.positional' -- "$@") || return 1
+    _mutate_config --argjson tags "$tags" '
+        (reduce $tags[] as $t ({}; .[$t] = true)) as $removed
+        | def gone: if type == "string" then $removed[.] == true else false end;
+        def references_removed:
+            .inboundTag?
+            | if type == "string" then split(",") elif type == "array" then . else [] end
+            | any(.[]; gone);
+        .inbounds |= map(select((type != "object") or (.tag | gone | not)))
+        | if (.routing.rules | type) == "array" then
+            .routing.rules |= map(select((type != "object") or (references_removed | not)))
+          else . end'
+}
+
 _delete_node_apply_multi() {
     # 参数是 tag/fingerprint 交错对: 只有指纹与当前内容一致才允许删除。
     local del_tags=() del_idents=() dt now
@@ -5281,7 +5193,7 @@ _delete_node_apply_multi() {
         return 1
     fi
     # 自签证书询问在锁外(_delete_node)完成, 这里只消费回答
-    local del_ttags=() dtt rrc existing
+    local del_ttags=() dtt rrc
     for dt in "${del_tags[@]}"; do
         dtt=$(jq -r '.tunnel_tag // empty' "$NODES_DIR/${dt}.json" 2>/dev/null)
         [ -n "$dtt" ] || continue
@@ -5292,26 +5204,10 @@ _delete_node_apply_multi() {
             _warn "无法确认 Reality tunnel 是否仍被引用, 保留 tunnel 与路由规则: $dtt"
             continue
         fi
-        local duplicate=0
-        for existing in "${del_ttags[@]}"; do
-            [ "$existing" = "$dtt" ] && { duplicate=1; break; }
-        done
-        [ "$duplicate" -eq 1 ] || del_ttags+=("$dtt")
+        del_ttags+=("$dtt")
     done
 
-    local tun_json='[]'
-    [ ${#del_ttags[@]} -gt 0 ] && tun_json=$(printf '%s\n' "${del_ttags[@]}" | jq -R . | jq -s .)
-    local all_json; all_json=$(printf '%s\n' "${del_tags[@]}" "${del_ttags[@]}" | jq -R . | jq -s .)
-
-    # 同口径: type 守卫防止非对象规则/入站元素让 jq 整体报错。
-    # tag 同样需 as 绑定后再 index(index 参数以 $all_tags 为输入求值)
-    # 路由规则可能引用节点自身 tag，也可能引用 Reality tunnel tag。
-    # 节点删除必须清理前者，后者仅在 tunnel 不再被其他节点引用时清理。
-    local route_tags_json; route_tags_json=$(printf '%s\n' "${del_tags[@]}" "${del_ttags[@]}" | jq -R . | jq -s .)
-    local jq_multi='.inbounds |= map(select((type != "object") or ((.tag // "") as $tg | ($all_tags | index($tg)) == null)))'
-    jq_multi="$jq_multi | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (.inboundTag as \$ib | ([\$route_tags[] | . as \$rt | (((\$ib | if type == \"string\" then split(\",\") elif type == \"array\" then . else [] end) | index(\$rt)) == null)] | all))))"
-
-    if _mutate_config --argjson all_tags "$all_json" --argjson route_tags "$route_tags_json" "$jq_multi"; then
+    if _delete_inbounds_and_routes "${del_tags[@]}" "${del_ttags[@]}"; then
         _HY2_HOP_TD=()
         for dt in "${del_tags[@]}"; do
             _delete_node_meta_file "$dt" || return 1
@@ -5351,12 +5247,9 @@ _delete_node_apply_single() {
             2) preserve_tunnel=1; _warn "无法确认 Reality tunnel 是否仍被引用, 保留 tunnel 与路由规则: $tunnel_tag" ;;
         esac
     fi
-    local route_tags_json; route_tags_json=$(jq -n --arg t "$tag" --arg tt "$tunnel_tag" --argjson keep_tunnel "$preserve_tunnel" \
-        '[$t] + (if $tt != "" and ($keep_tunnel | not) then [$tt] else [] end)') || return 1
-    local jq_filter="$XD_NODE_JQ_DEL_INBOUND"
-    jq_filter="$jq_filter | .routing.rules |= map(select((type != \"object\") or .inboundTag == null or (.inboundTag as \$ib | ([\$route_tags[] | . as \$rt | (((\$ib | if type == \"string\" then split(\",\") elif type == \"array\" then . else [] end) | index(\$rt)) == null)] | all))))"
+    local -a removed=("$tag")
     if [ -n "$tunnel_tag" ] && [ "$preserve_tunnel" -eq 0 ]; then
-        jq_filter="$jq_filter | .inbounds |= map(select((type != \"object\") or ((.tag // \"\") != \$tg)))"
+        removed+=("$tunnel_tag")
     fi
     # //hop 校验与 teardown 都在锁内完成; 任一失败即取消删除, 节点保持原状。
     local hop_port ranges=""
@@ -5364,7 +5257,6 @@ _delete_node_apply_single() {
         return 1
     fi
     if [ "$proto" = "hysteria2" ]; then
-        _hy2_hop_meta_ok "$tag" || return 1
         ranges=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || return 1
         if [ -n "$ranges" ]; then
             # 存在 hop 规则但 iptables 不可用 → 无法安全删除(否则删 config/metadata
@@ -5397,7 +5289,7 @@ _delete_node_apply_single() {
         fi
     fi
     # 自签证书询问在锁外(_delete_node)完成, 这里只消费回答
-    if _mutate_config --arg t "$tag" --arg tg "$tunnel_tag" --argjson route_tags "$route_tags_json" "$jq_filter"; then
+    if _delete_inbounds_and_routes "${removed[@]}"; then
         _HY2_HOP_TD=()
         _delete_node_meta_file "$tag" || return 1
         _success "节点已删除"
@@ -6022,12 +5914,8 @@ _modify_port() {
     if [ "$proto" = "hysteria2" ]; then
         # 与删除语义一致——hop metadata 存在但无法解析时 fail-closed, 不能把
         # "损坏"当成"没有 hop"走普通 _mutate_config 改监听端口(否则旧 DNAT 残留, hop 失效)
-        if ! _hy2_hop_meta_ok "$tag"; then
-            _error "节点 hop 元数据损坏, 无法安全修改端口: $tag"
-            _press_any_key; return 1
-        fi
         local ranges
-        ranges=$(_read_hop_ranges "$meta") || return 1
+        ranges=$(_read_hop_ranges "$meta") || { _press_any_key; return 1; }
         if [ -n "$ranges" ]; then
             if ! command -v iptables >/dev/null 2>&1; then
                 _error "节点已启用端口跳跃, 但 iptables 不可用, 无法安全修改端口: $tag"
@@ -6384,13 +6272,8 @@ _hy2_toggle_hop() {
         read -rp "  确认禁用端口跳跃? [y/N]: " ans
         case "$ans" in
             y|Y)
-                # 事务: 生成新 metadata(删 hop 字段, 链接不再含 &mport=) ->
-                # runtime remove -> 原子持久化 -> 原子提交 metadata; 任一步失败回滚, 不永久分叉
-                local hopmeta newmeta
-                hopmeta=$(jq "$XD_HOP_JQ_DEL_FIELDS" "$meta") || { _error "生成元数据失败"; _press_any_key; return; }
-                newmeta=$(_hy2_gen_newmeta "$meta" "$hopmeta") || { _error "重建分享链接失败"; _press_any_key; return; }
                 # shellcheck disable=SC2086
-                if ! _hy2_hop_txn remove "$meta" "$newmeta" "$port" $cur_ranges; then
+                if ! _hy2_hop_txn remove "$meta" "$port" $cur_ranges; then
                     _error "端口跳跃禁用失败, 已回滚(iptables/metadata 保持一致)"
                     _press_any_key; return
                 fi
@@ -6414,40 +6297,14 @@ _hy2_toggle_hop() {
         # 解析并验证
         local parsed
         parsed=$(_parse_hop_ranges "$hop_input") || { _press_any_key; return; }
-        # 区间覆盖其它节点的 UDP 监听端口时, 对方流量会被本节点的 DNAT 劫持。
-        local chk_range chk_s chk_e
-        for chk_range in $parsed; do
-            chk_s=${chk_range%%:*}; chk_e=${chk_range##*:}
-            if _range_hits_other_udp "$chk_s" "$chk_e" "$tag"; then
-                _error "端口范围 ${chk_range} 覆盖其它节点的 UDP 端口, 会被 DNAT 劫持; 请先调整该节点端口或改用其它范围"
-                _press_any_key; return
-            fi
-        done
-        # 规范化输入(用于存储和显示)
-        local normalized=""
-        local range
-        for range in $parsed; do
-            local rs re
-            rs=$(echo "$range" | cut -d: -f1)
-            re=$(echo "$range" | cut -d: -f2)
-            if [ "$rs" = "$re" ]; then
-                normalized="${normalized:+$normalized,}$rs"
-            else
-                normalized="${normalized:+$normalized,}$rs-$re"
-            fi
-        done
-        # 事务: 生成新 metadata(hop 字段 + 含 &mport= 的分享链接) ->
-        # runtime add -> 原子持久化 -> 原子提交 metadata; 任一步失败回滚, 不永久分叉
-        local hopmeta newmeta
-        hopmeta=$(jq --arg r "$normalized" \
-                   '.hop_ranges=$r' "$meta") || { _error "生成元数据失败"; _press_any_key; return; }
-        newmeta=$(_hy2_gen_newmeta "$meta" "$hopmeta") || { _error "重建分享链接失败"; _press_any_key; return; }
+        # 锁内统一校验冲突、生成元数据和分享链接。
         # shellcheck disable=SC2086
-        if ! _hy2_hop_txn add "$meta" "$newmeta" "$port" $parsed; then
+        if ! _hy2_hop_txn add "$meta" "$port" $parsed; then
             _error "iptables 规则添加失败或已回滚, 请检查内核是否支持 nat 模块"
             _press_any_key; return
         fi
-        _success "端口跳跃已启用: ${normalized} → ${port}"
+        local normalized=${parsed// /,}
+        _success "端口跳跃已启用: ${normalized//:/-} → ${port}"
         # 分享链接随 metadata 重建(加入 mport)
         _hy2_sync_derived "$meta" || _warn "分享链接未完成同步(原因见上方告警), 请核对 ${meta}"
         _tip "iptables DNAT 已生效, 客户端可连接范围内任意端口"

@@ -61,6 +61,12 @@ iptables() { fake_nat v4 "$@"; }
 ip6tables() { fake_nat v6 "$@"; }
 _pkg_install() { fail "不应调用软件包安装"; }
 _ensure_iptables || fail "已有 iptables"
+for bad in '' '{}{}' '{"protocol":"hysteria2","tag":"bad","port":443,"hop_ranges":"2053\n"}'; do
+    printf %s "$bad" > "$NODES_DIR/bad.json"
+    if _hy2_restore_locked manual 2>/dev/null; then fail "跳过损坏的节点文件"; fi
+    [ ! -e "$fixture/enabled" ] && [ "$(cat "$fixture/v4")" = "$other" ] || fail "校验前修改服务或规则"
+done
+rm -f "$NODES_DIR/bad.json"
 reject=1
 if _hy2_restore_locked manual 2>/dev/null; then fail "忽略服务启用失败"; fi
 [ "$(cat "$fixture/v4")" = "$other" ] || fail "启用失败仍修改运行时"

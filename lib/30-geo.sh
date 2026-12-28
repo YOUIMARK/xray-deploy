@@ -742,46 +742,34 @@ _route_inbound_has_block_fallback() {   # <tag>
         ] | length > 0' >/dev/null 2>&1
 }
 
-# 列出带 tag 的入站; 选中项输出到 stdout, 列表和提示走 stderr。
-_route_pick_inbound() {
-    local values="" count="" i="" tag="" choice="" idx=""
-    values=$(_config_jq -c '[.inbounds[]? | .tag
-        | select(type == "string" and length > 0)
-        | select(startswith("reality-tunnel-node.") | not)] | unique') || return 1
-    count=$(printf '%s' "$values" | jq 'length') || return 1
-    if [ "$count" -eq 0 ]; then
-        _warn "当前没有带 tag 的入站, 无法按 inboundTag 匹配"
-        return 1
-    fi
-    for ((i = 0; i < count; i++)); do
-        tag=$(printf '%s' "$values" | jq -r --argjson i "$i" '.[$i]') || return 1
-        printf '    [%d] %s\n' "$((i + 1))" "$tag" >&2
+# 一次读取并生成整张菜单。每项两行，分别为原始 tag 和显示文本，禁止控制字符扰乱编号。
+_route_pick_tag() {
+    local kind="$1" prompt="$2" hint="$3" rows choice idx i
+    local -a items
+    rows=$(_config_jq -r --arg kind "$kind" '
+        def clean: if test("[\\x00-\\x1f\\x7f]") then error("标签或协议含控制字符") else . end;
+        if $kind == "in" then
+            [.inbounds[]? | .tag | strings | select(length > 0 and (startswith("reality-tunnel-node.") | not))]
+            | unique[] | clean | ., .
+        else
+            .outbounds[]? | select(.tag? != null)
+            | (.tag | tostring | clean) as $t
+            | $t, "\($t) (\(.protocol // "" | tostring | clean))"
+        end') || return 1
+    [ -n "$rows" ] || { _warn "$hint"; return 1; }
+    mapfile -t items <<< "$rows"
+    local count=$((${#items[@]} / 2))
+    for ((i=0; i<count; i++)); do
+        printf '    [%d] %s\n' "$((i+1))" "${items[2*i+1]}" >&2
     done
-    read -rp "  选择入站(0 取消): " choice || return 1
+    read -rp "  选择${prompt}(0 取消): " choice || return 1
     case "$choice" in ''|0) return 1 ;; esac
     idx=$(_xd_index_from_choice "$choice" "$count") || { _warn "无效编号"; return 1; }
-    printf '%s' "$values" | jq -r --argjson i "$idx" '.[$i]'
+    printf '%s\n' "${items[2*idx]}"
 }
 
-# 列出所有出站 tag; 选中项输出到 stdout。
-_route_pick_outbound() {
-    local values="" count="" i="" tag="" proto="" choice="" idx=""
-    values=$(_config_jq -c '[.outbounds[]? | select(.tag? != null) | {tag: .tag, protocol: (.protocol // "")}]') || return 1
-    count=$(printf '%s' "$values" | jq 'length') || return 1
-    if [ "$count" -eq 0 ]; then
-        _warn "当前没有可用的出站(outbounds)"
-        return 1
-    fi
-    for ((i = 0; i < count; i++)); do
-        tag=$(printf '%s' "$values" | jq -r --argjson i "$i" '.[$i].tag') || return 1
-        proto=$(printf '%s' "$values" | jq -r --argjson i "$i" '.[$i].protocol') || return 1
-        printf '    [%d] %s (%s)\n' "$((i + 1))" "$tag" "$proto" >&2
-    done
-    read -rp "  选择出口(0 取消): " choice || return 1
-    case "$choice" in ''|0) return 1 ;; esac
-    idx=$(_xd_index_from_choice "$choice" "$count") || { _warn "无效编号"; return 1; }
-    printf '%s' "$values" | jq -r --argjson i "$idx" '.[$i].tag'
-}
+_route_pick_inbound() { _route_pick_tag in 入站 "当前没有带 tag 的入站, 无法按 inboundTag 匹配"; }
+_route_pick_outbound() { _route_pick_tag out 出口 "当前没有可用的出站(outbounds)"; }
 
 _route_commit_add_rule() {
     local rule="$1" pos="$2"

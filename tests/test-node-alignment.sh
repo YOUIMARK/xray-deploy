@@ -147,6 +147,31 @@ single_delete_node_routing() (
 )
 check 'single-delete removes node routing rules' single_delete_node_routing
 
+# 删除入口持有相同标签集合时，单删和多删的结果应相同。共享、归属不明的隧道均保留。
+tunnel_delete_probe() (
+    local mode="$1" refs="$2" d="$TMP/delete-$1-$2" id
+    CONFIG_DIR="$d/conf" NODES_DIR="$d/nodes" STATE_DIR="$d/state"
+    mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$STATE_DIR"
+    eval "$actual_config_jq"
+    echo '{"inbounds":[{"tag":"a"},{"tag":"tun"},{"tag":"keep"}],"routing":{"rules":[{"inboundTag":["a"]},{"inboundTag":"tun,other"},{"inboundTag":["keep"]}]}}' > "$CONFIG_DIR/in.json"
+    echo '{"tag":"a","protocol":"vless-xhttp-reality","tunnel_tag":"tun"}' > "$NODES_DIR/a.json"
+    _reality_tunnel_has_surviving_refs() { return "$refs"; }
+    _hy2_hop_teardown_all() { :; }
+    _hy2_purge_self_certs() { :; }
+    _mutate_config() { _config_jq "$@" > "$d/result"; }
+    id=$(_node_identity a) || return 1
+    "_delete_node_apply_$mode" a "$id" || return 1
+    jq -e --argjson refs "$refs" '
+        ([.inbounds[].tag] == (if $refs == 1 then ["keep"] else ["tun","keep"] end))
+        and ([.routing.rules[].inboundTag] == (if $refs == 1 then [["keep"]] else ["tun,other",["keep"]] end))
+    ' "$d/result" >/dev/null
+)
+for mode in single multi; do
+    for refs in 0 1 2; do
+        check "删除节点与隧道路由一致 $mode refs=$refs" tunnel_delete_probe "$mode" "$refs"
+    done
+done
+
 # 新节点 UDP 端口落进其它节点已启用的跳跃区间会被 PREROUTING DNAT 静默劫持, 必须重问;
 # 改端口时节点自身的跳跃区间不算冲突。
 hop_range_port_conflict() (
@@ -169,37 +194,83 @@ check 'UDP port inside another node hop range is rejected' hop_range_port_confli
 # 跳跃范围输入允许全角/半角逗号混用: 解析入口归一, 切词仍按半角逗号。
 check 'hop ranges parse mixed full/half-width commas' eq "$(_parse_hop_ranges '11，13，15-17')" "$(_parse_hop_ranges '11,13,15-17')"
 
+# 任何已排除、被监听或已写入配置的候选都不能在重试耗尽时被返回。
+tunnel_port_probe() (
+    local occupied port
+    _gen_random_port() { printf 4444; }
+    _input_port() { printf 443; }
+    _check_port_occupied() { [ "$occupied" = listen ]; }
+    _check_port_in_config() { [ "$occupied" = config ]; }
+    for occupied in listen config; do
+        port=$(_gen_free_tunnel_port 443) && return 1
+        [ -z "$port" ] || return 1
+        _prompt_reality_ports tunnel example.test >/dev/null && return 1
+    done
+    occupied=none
+    port=$(_gen_free_tunnel_port 4444) && return 1
+    [ -z "$port" ] && [ "$(_gen_free_tunnel_port 443)" = 4444 ]
+)
+check '隧道端口重试耗尽后取消创建' tunnel_port_probe
+
+# 输入完成后其他事务可能抢占端口，写入时须按锁内元数据复核，失败不得安装服务或改动规则。
+hop_locked_probe() (
+    local dir="$TMP/hop-locked"
+    CONFIG_DIR="$dir/conf" NODES_DIR="$dir/nodes"
+    mkdir -p "$NODES_DIR" "$CONFIG_DIR"
+    eval "$actual_config_jq"
+    _txn_allow_config_write() { :; }
+    _hy2_gen_newmeta() { touch "$dir/changed"; return 1; }
+    echo '{"tag":"self","protocol":"hysteria2","port":443}' > "$NODES_DIR/self.json"
+    echo '{"inbounds":[{"tag":"self","protocol":"hysteria","port":443}]}' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp self 443 443 500:550 && return 1
+    echo '{"hop_ranges":"550-600"}' > "$NODES_DIR/other.json"
+    _hy2_hop_txn_locked add "$NODES_DIR/self.json" 443 443 500:550 && return 1
+    [ ! -e "$dir/changed" ] || return 1
+    echo '{}' > "$NODES_DIR/other.json"
+    _hy2_hop_txn_locked add "$NODES_DIR/self.json" 443 443 500:550 && return 1
+    [ -e "$dir/changed" ]
+)
+check '锁内复核最后一段端口冲突' hop_locked_probe
+
 # 反向检查: 新跳跃区间覆盖 config 里的 UDP 入站时要命中。
 udp_range_conflict_probe() (
     local dir="$TMP/udp-range"
     NODES_DIR="$dir/nodes"
     rm -rf "$dir"; mkdir -p "$NODES_DIR"
     printf '{"tag":"xd-hy2-41000","protocol":"hysteria2","port":41000}' > "$NODES_DIR/xd-hy2-41000.json"
-    _xray_udp_port_ranges() { printf '40000:40000\n45000:45000\n'; }
-    _range_hits_other_udp 39900 40100 xd-hy2-41000 || return 1
-    _range_hits_other_udp 46000 47000 xd-hy2-41000 && return 1
+    eval "$actual_config_jq"
+    CONFIG_DIR="$dir/conf"
+    mkdir "$CONFIG_DIR"
+    echo '{"inbounds":[{"protocol":"wireguard","port":"40000,45000"}]}' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp xd-hy2-41000 41000 39900:40100 || return 1
+    _range_hits_other_udp xd-hy2-41000 41000 46000:47000 && return 1
     # 本节点自身的监听端口不算冲突。
-    _xray_udp_port_ranges() { printf '41000:41000\n'; }
-    _range_hits_other_udp 40000 42000 xd-hy2-41000 && return 1
+    echo '{"inbounds":[{"tag":"xd-hy2-41000","protocol":"hysteria","port":41000}]}' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp xd-hy2-41000 41000 40000:42000 && return 1
+    # 另一个 UDP 入站恰好与本节点同端口，不能一起排除。
+    echo '{"inbounds":[{"tag":"other","protocol":"wireguard","port":41000}]}' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp xd-hy2-41000 41000 1000 41000 || return 1
+    echo '{broken' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp xd-hy2-41000 41000 51000 2>/dev/null || return 1
     # 其它节点已启用的跳跃区间与本区间重叠也要拒绝(两条 DNAT 抢同一目的端口)。
     printf '{"tag":"xd-hy2-20000","protocol":"hysteria2","port":20000,"hop_ranges":"20000-50000"}' \
         > "$NODES_DIR/xd-hy2-20000.json"
-    _xray_udp_port_ranges() { :; }
-    _range_hits_other_udp 45000 46000 xd-hy2-41000 || return 1
-    _range_hits_other_udp 51000 52000 xd-hy2-41000 && return 1
+    echo '{"inbounds":[]}' > "$CONFIG_DIR/in.json"
+    _range_hits_other_udp xd-hy2-41000 41000 45000:46000 || return 1
+    _range_hits_other_udp xd-hy2-41000 41000 51000:52000 && return 1
     # 自身已有的跳跃区间不算冲突(改区间/重开跳跃时复用同一范围)。
     rm -f "$NODES_DIR/xd-hy2-20000.json"
     printf '{"tag":"xd-hy2-41000","protocol":"hysteria2","port":41000,"hop_ranges":"40000-42000"}' \
         > "$NODES_DIR/xd-hy2-41000.json"
-    _range_hits_other_udp 40000 42000 xd-hy2-41000 && return 1
+    _range_hits_other_udp xd-hy2-41000 41000 40000:42000 && return 1
     # 他人元数据损坏 = 未知占用, 同样按冲突处理(fail-closed)。
     printf '{broken' > "$NODES_DIR/bad.json"
-    _range_hits_other_udp 60000 61000 xd-hy2-41000 || return 1
+    _range_hits_other_udp xd-hy2-41000 41000 60000:61000 || return 1
     return 0
 )
 check 'hop range conflict covers Xray UDP inbounds and other hop ranges' udp_range_conflict_probe
 
-# hop_ranges 是合法 JSON 但值非法时, 必须按"元数据不可读"处理(与 _hy2_hop_meta_ok 同口径);
+# hop_ranges 是合法 JSON 但值非法时, 必须按"元数据不可读"处理(单文件和批量同口径);
 # 必须逐项校验所有 token, 否则混合合法/非法、越界、倒置区间会绕过冲突判定。
 hop_ranges_invalid_value_fail_closed() (
     local dir="$TMP/hop-badval" bad
@@ -209,7 +280,7 @@ hop_ranges_invalid_value_fail_closed() (
         printf '{"tag":"xd-hy2-badval","protocol":"hysteria2","port":40000,"hop_ranges":"%s"}' "$bad" \
             > "$NODES_DIR/xd-hy2-badval.json"
         _port_in_hop_ranges 61000 2>/dev/null || return 1
-        _range_hits_other_udp 60000 61000 '' 2>/dev/null || return 1
+        _range_hits_other_udp '' '' 60000:61000 2>/dev/null || return 1
     done
     # 阴性对照: 上一轮实现只校验首个合法 token 即 break, 混合值会放行;
     # 证明本轮逐项校验的断言能捕获回归。
@@ -228,7 +299,7 @@ hop_ranges_invalid_value_fail_closed() (
         printf '{"tag":"xd-hy2-badval","protocol":"hysteria2","port":40000,"hop_ranges":"40000-42000,garbage"}' \
             > "$NODES_DIR/xd-hy2-badval.json"
         _port_in_hop_ranges 61000 2>/dev/null && return 1
-        _range_hits_other_udp 60000 61000 '' 2>/dev/null && return 1
+        _range_hits_other_udp '' '' 60000:61000 2>/dev/null && return 1
         return 0
     ) || return 1
     return 0

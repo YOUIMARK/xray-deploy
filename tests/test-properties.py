@@ -7,9 +7,11 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -282,6 +284,84 @@ def test_shell_url_encode_roundtrip():
         check("Shell/Python URL 编码往返", False, repr(error))
 
 
+def shell_examples(name, commands, prelude=""):
+    """在单个 Bash 进程中执行生产函数。每条命令恰好产生一行，连同输入报告反例。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        script = """
+set -u
+. lib/00-common.sh
+. lib/30-geo.sh
+. lib/50-nodes.sh
+NODES_DIR="$1/nodes"
+CONFIG_DIR="$1/conf"
+mkdir "$NODES_DIR" "$CONFIG_DIR" || exit 1
+""" + prelude + "\n" + "\n".join(cmd for cmd, _ in commands)
+        result = subprocess.run(["bash", "-s", "--", tmp], cwd=ROOT, input=script,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    lines = result.stdout.splitlines()
+    check(name + " 输出行数", result.returncode == 0 and len(lines) == len(commands),
+          f"{len(lines)}/{len(commands)} {result.stderr[-400:]}")
+    for (cmd, expected), actual in zip(commands, lines):
+        check(name, actual == expected, f"{cmd!r}: {actual!r} != {expected!r}")
+
+
+def test_hop_intervals():
+    # f96f985、08cdc9a、dfcde5d、d1c79af。独立按端口集合求交，含端点相等、相邻和退化区间。
+    examples = []
+    for _ in range(CASES):
+        lo = RNG.choice([1, RNG.randint(2, 65490), 65490])
+        a, b, c, d = [lo + RNG.randrange(46) for _ in range(4)]
+        a, b = sorted((a, b))
+        c, d = sorted((c, d))
+        common = set(range(a, b + 1)).intersection(range(c, d + 1))
+        meta = json.dumps({"hop_ranges": f"{a}-{b}"})
+        examples.append((f"echo '{meta}' > \"$NODES_DIR/a.json\"; "
+                         f"_range_hits_other_udp self 443 {c}:{d}; echo $?", "0" if common else "1"))
+        expected = "bad" if common else " ".join(str(x) if x == y else f"{x}:{y}"
+                                                for x, y in [(a, b), (c, d)])
+        examples.append((f"_parse_hop_ranges '{a}-{b}，{c}-{d}' || echo bad", expected))
+    examples.append(('echo \'{"hop_ranges":"1,5-6"}\' > "$NODES_DIR/a.json"; '
+                     '_port_in_hop_ranges 65535 self; echo $?', "1"))
+    broken = ["", "  ", "{}{}", "[]", "{", "null"]
+    for value in [False, None, "", " ", ",,", "1,*", "0", "65536", "2-1", "1-2-3", "1\0", [], {}]:
+        broken.append(json.dumps({"hop_ranges": value}))
+    for raw in broken:
+        examples.append((f"printf %s {shlex.quote(raw)} > \"$NODES_DIR/b.json\"; "
+                         "_port_in_hop_ranges 65535 self; echo $?", "0"))
+    shell_examples("跳跃区间闭区间与损坏文件", examples,
+                   'echo \'{"hop_ranges":"1-65535"}\' > "$NODES_DIR/self.json"')
+
+
+def test_route_choices_and_deletion():
+    # b1cd26b、a772d1f。入站去重排序，出站保序。删除只匹配完整标签，保持无关项的顺序。
+    cases = []
+    for _ in range(max(10, CASES // 4)):
+        tags = [RNG.choice(["a", "aa", "节点", "x y", "-v", "a\\b", "🛰", "x%y"]) for _ in range(8)]
+        tags.append("reality-tunnel-node.123")
+        inputs = sorted(set(tags[:-1]))
+        rules, keep = [], []
+        removed = RNG.choice(inputs)
+        for i in range(8):
+            refs = RNG.sample(tags, RNG.randint(1, 3))
+            rules.append({"inboundTag": refs if i % 2 else ",".join(refs), "ruleTag": str(i)})
+            if removed not in refs:
+                keep.append(str(i))
+        config = {"inbounds": [{"tag": x} for x in tags], "outbounds": [{"tag": x} for x in tags],
+                  "routing": {"rules": rules}}
+        setup = f"printf %s {shlex.quote(json.dumps(config))} > \"$CONFIG_DIR/config.json\"; "
+        for direction, options in [("inbound", inputs), ("outbound", tags)]:
+            idx = RNG.randrange(len(options))
+            cases.append((setup + f"_route_pick_{direction} <<< 00{idx+1} || echo bad", options[idx]))
+        cases.append((f"_delete_inbounds_and_routes {shlex.quote(removed)} | "
+                      "jq -cr '[[.inbounds[].tag], [.routing.rules[].ruleTag]]'",
+                      json.dumps([[x for x in tags if x != removed], keep], ensure_ascii=False, separators=(",", ":"))))
+    for bad in ["foo\nbar", "foo\x1b[2J", "foo\0bar"]:
+        config = json.dumps({"outbounds": [{"tag": bad}]})
+        cases.append((f"printf %s {shlex.quote(config)} > \"$CONFIG_DIR/config.json\"; "
+                      "_route_pick_outbound <<< 1 || echo bad", "bad"))
+    shell_examples("路由菜单和删除", cases, '_mutate_config() { _config_jq "$@"; }')
+
+
 def main():
     tests = [
         test_single_canonical_link_with_scheme_in_tag,
@@ -293,6 +373,8 @@ def main():
         test_cleartext_transport_vision_requires_encryption,
         test_fullwidth_punctuation_boundary,
         test_shell_url_encode_roundtrip,
+        test_hop_intervals,
+        test_route_choices_and_deletion,
     ]
     for test in tests:
         try:
