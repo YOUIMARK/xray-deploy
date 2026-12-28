@@ -788,6 +788,28 @@ _route_commit_add_rule() {
     _mutate_config --argjson rule "$rule" --arg pos "$pos" "$ROUTE_ADD_RULE_JQ"
 }
 
+# 与写入共用配置锁。末尾追加只排除同出口、同字段且没有额外条件的规则。
+# 前插可改变优先级，故只对本次输入去重。返回 2 表示无需写入和重启。
+_route_add_warp_locked() {
+    local rule="$1" pos="$2" field="$3" filtered
+    filtered=$(_config_jq -c --argjson rule "$rule" --arg pos "$pos" --arg f "$field" '
+        (if $pos == "head" then {} else
+            reduce (.routing.rules[]? | objects
+              | select(.outboundTag == "warp" and (.type // "field") == "field")
+              | select((keys - [$f, "outboundTag", "type", "ruleTag"]) == [])
+              | .[$f]
+              | if type == "string" then split(",")[] | gsub("^\\s+|\\s+$"; "")
+                elif type == "array" then .[] | strings else empty end
+            ) as $v ({}; .[$v] = true)
+         end) as $seen
+        | reduce $rule[$f][] as $v ({seen:$seen, values:[]};
+            if .seen[$v] then . else .seen[$v] = true | .values += [$v] end)
+        | .values as $values
+        | if $values == [] then null else $rule | .[$f] = $values end') || return 1
+    [ "$filtered" != null ] || return 2
+    _route_commit_add_rule "$filtered" "$pos" || return 1
+}
+
 _route_commit_delete_rule() {
     local rule="$1"
     _mutate_config --argjson rule "$rule" "$ROUTE_DELETE_RULE_JQ"
@@ -881,11 +903,17 @@ _route_add_rule_flow() {
         y|Y) ;;
         *) _info "已取消"; return 0 ;;
     esac
-    if _route_commit_add_rule "$rule" "$pos"; then
-        _success "路由规则已添加"
+    local rc=0
+    if [ "$outbound" = warp ] && [[ $field == domain || $field == ip ]]; then
+        _with_config_lock _route_add_warp_locked "$rule" "$pos" "$field" || rc=$?
     else
-        _error "添加失败(配置已回滚)"
+        _route_commit_add_rule "$rule" "$pos" || rc=1
     fi
+    case "$rc" in
+        0) _success "路由规则已添加" ;;
+        2) _info "WARP 规则已覆盖全部输入，跳过写入和重启" ;;
+        *) _error "添加路由规则失败"; return 1 ;;
+    esac
 }
 
 # 删除: 列出全部规则; 节点定向规则由节点/Reality 管理维护, 拒绝在此删除。

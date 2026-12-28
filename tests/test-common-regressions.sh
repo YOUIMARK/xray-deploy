@@ -250,6 +250,38 @@ route_rule_filters() (
 setup_case route-filters
 check 'route add inserts after node rules and delete matches by content' route_rule_filters
 
+route_warp_dedup() (
+    local log="$DEPLOY_DIR/events"
+    _config_edit_preflight() { :; }
+    _backup_config() { echo backup >> "$log"; }
+    _restart_xray_verified() { echo restart >> "$log"; }
+    _config_write_merged '{"outbounds":[{"tag":"warp","protocol":"wireguard"},{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[
+            {"inboundTag":["a"],"domain":["a.example"],"outboundTag":"warp"},
+            {"domain":["b.example"],"outboundTag":"direct"},
+            {"domain":["c.example"],"port":"443","outboundTag":"warp"},
+            {"domain":["example.com"],"outboundTag":"warp","type":"field"},
+            {"domain":"one.example","outboundTag":"warp"},
+            {"ip":"192.0.2.3, 192.0.2.4","outboundTag":"warp"},
+            {"ip":["192.0.2.1"],"outboundTag":"warp"}
+        ]}}' || return 1
+    cp "$CONFIG_DIR/05_routing.json" "$DEPLOY_DIR/before" || return 1
+    _route_add_rule_flow <<< $'1\nexample.com,example.com,one.example\n1\n1\ny' > "$DEPLOY_DIR/output" 2>&1 || return 1
+    grep -q '跳过写入' "$DEPLOY_DIR/output" && [ ! -e "$log" ] || return 1
+    _route_add_rule_flow <<< $'2\n192.0.2.4,192.0.2.3\n1\n1\ny' > "$DEPLOY_DIR/output" 2>&1 || return 1
+    grep -q '跳过写入' "$DEPLOY_DIR/output" && [ ! -e "$log" ] || return 1
+    cmp -s "$CONFIG_DIR/05_routing.json" "$DEPLOY_DIR/before" || return 1
+    _route_add_rule_flow <<< $'1\nc.example,example.com,b.example,a.example,c.example\n1\n1\ny' >/dev/null 2>&1 || return 1
+    _config_jq -e '.routing.rules[-1].domain == ["c.example","b.example","a.example"]' >/dev/null || return 1
+    _route_add_rule_flow <<< $'2\n192.0.2.1,192.0.2.2,192.0.2.2\n1\n1\ny' >/dev/null 2>&1 || return 1
+    _config_jq -e '.routing.rules[-1].ip == ["192.0.2.2"]' >/dev/null || return 1
+    _route_add_rule_flow <<< $'1\nexample.com,example.com\n1\n2\ny' >/dev/null 2>&1 || return 1
+    _config_jq -e '.routing.rules[1].domain == ["example.com"]' >/dev/null || return 1
+    [ "$(grep -c restart "$log")" = 3 ]
+)
+setup_case route-warp-dedup
+check 'WARP 末尾追加仅补缺失值，保留顺序、条件差异和前插优先级' route_warp_dedup
+
 route_inbound_ownership() (
     mkdir -p "$BIN_DIR"
     printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"

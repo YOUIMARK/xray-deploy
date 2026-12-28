@@ -1158,19 +1158,27 @@ _modify_node() {
     echo; echo -e "  ${CYAN}【修改节点】${NC}"
     printf "  %-3s %-21s %-20s %-30s %-6s %s\n" "#" "ID" "名称" "协议" "端口" "监听"
     echo "  -------------------------------------------------------------------------------------------"
-    local tags=() i=1 tag name proto port listen node_id rest
+    local tags=() i=1 tag name proto port listen node_id rest has_hy2=0
     while IFS=$'\x1f' read -r tag node_id name proto port listen rest; do
         [[ "$rest" == *$'\x1fEND' ]] || { _warn "节点元数据行格式异常, 已跳过: ${tag:-?}"; continue; }
         tags+=("$tag")
+        [ "$proto" = hysteria2 ] && has_hy2=1
         [ -n "$node_id" ] || node_id="—"
         [ -n "$name" ] || name="$tag"
         printf "  ${GREEN}[%d]${NC} %-21s %s %-30s %-6s %s\n" \
             "$i" "${node_id}" "$(_menu_name_pad "${name:-$tag}")" "${proto:-?}" "${port:-?}" "${listen:-::}"
         i=$((i+1))
     done < <(_node_rows)
+    if [ "$has_hy2" = 1 ]; then
+        echo -e "  ${GREEN}[h]${NC} 查看全部 Hy2 端口跳跃状态"
+    fi
     echo -e "  ${GREEN}[0]${NC} 返回"
     local choice
     read -rp "  选择节点: " choice || return 0
+    if [ "$has_hy2" = 1 ] && [[ $choice == [hH] ]]; then
+        _hy2_view_hop
+        return
+    fi
     [ "$choice" = "0" ] && return
     local idx
     idx=$(_xd_index_from_choice "$choice" "${#tags[@]}") || { _warn "无效选择"; _press_any_key; return; }

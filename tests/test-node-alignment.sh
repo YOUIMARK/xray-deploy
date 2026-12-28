@@ -62,6 +62,65 @@ multi_delete_routing() (
 )
 check 'multi-delete removes tunnel routing rules by element' multi_delete_routing
 
+delete_all_probe() (
+    local d="$TMP/delete-all" bad change rows
+    CONFIG_DIR="$d/confs" NODES_DIR="$d/nodes" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$STATE_DIR" "$BACKUP_DIR"
+    eval "$actual_config_jq"
+    clear() { :; }
+    _press_any_key() { :; }
+    _with_config_lock() { "$@"; }
+    _with_core_lock() { "$@"; }
+    _txn_allow_config_write() { :; }
+    _backup_config() { :; }
+    _restart_xray_verified() { echo restart >> "$d/restarts"; }
+    _hy2_hop_teardown_all() { echo teardown >> "$d/actions"; }
+    _hy2_filter_skipped() { _HY2_DEL_KEEP=("$@"); }
+    _hy2_purge_self_certs() { :; }
+    _hy2_ask_purge_self_certs() {
+        case "$change" in
+            add) echo '{"tag":"C"}' > "$NODES_DIR/C.json" ;;
+            replace) echo '{"tag":"B","name":"changed"}' > "$NODES_DIR/B.json" ;;
+        esac
+    }
+    _config_write_merged '{"inbounds":[{"tag":"A"},{"tag":"B"},{"tag":"external"}],"routing":{"rules":[]}}' || return 1
+    echo '{"tag":"A","name":"Alpha"}' > "$NODES_DIR/A.json"
+    change=none
+    for bad in '' $'  \n' '{} {}' '[]' '{'; do
+        printf '%s' "$bad" > "$NODES_DIR/B.json"
+        rows=$(_node_rows) && return 1
+        [ "$(cut -d$'\x1f' -f1 <<< "$rows")" = $'A\nB' ] || return 1
+        _node_identity B >/dev/null && return 1
+        _delete_node <<< $'a\ny' > "$d/output"
+        if grep -q '确认删除全部' "$d/output"; then return 1; fi
+        [ -f "$NODES_DIR/A.json" ] && [ -f "$NODES_DIR/B.json" ] || return 1
+    done
+    # 模拟列表显示后、输入 a 前，B 已被另一会话替换。
+    echo '{"tag":"B","name":"Beta"}' > "$NODES_DIR/B.json"
+    (
+        read() {
+            if [ "${!#}" = choice ]; then echo '{"tag":"B","name":"new"}' > "$NODES_DIR/B.json"; fi
+            builtin read -r "$@"
+        }
+        _delete_node <<< $'a\ny' > "$d/output"
+    )
+    if grep -q '确认删除全部' "$d/output" || [ -e "$d/actions" ]; then return 1; fi
+    grep -q '"new"' "$NODES_DIR/B.json" || return 1
+    for change in replace add none; do
+        echo '{"tag":"B","name":"Beta"}' > "$NODES_DIR/B.json"
+        _delete_node <<< $'a\ny' > "$d/output"
+        grep -q '确认删除全部 2 个节点' "$d/output" || return 1
+        [ "$change" = none ] && break
+        [ ! -e "$d/actions" ] && [ ! -e "$d/restarts" ] || return 1
+        [ -f "$NODES_DIR/A.json" ] && [ -f "$NODES_DIR/B.json" ] || return 1
+        _config_jq -e '[.inbounds[].tag] == ["A","B","external"]' >/dev/null || return 1
+        if [ "$change" = add ]; then rm "$NODES_DIR/C.json" || return 1; fi
+    done
+    [ "$(_node_count)" = 0 ] && [ "$(cat "$d/restarts")" = restart ] &&
+        _config_jq -e '[.inbounds[].tag] == ["external"]' >/dev/null
+)
+check '全删拒绝异常元数据和确认后的节点变化，仅删除确认范围内的节点' delete_all_probe
+
 # 单删普通 Reality 节点也必须移除以节点自身 tag 绑定的路由规则。
 single_delete_node_routing() (
     local dir="$TMP/singledel"
@@ -1336,7 +1395,29 @@ config_sync_reality_tunnel_probe() (
         and .tunnel_port == 10443 and .sni == "tunnel.example" and .uuid == "uuid-new"
         and .public_key == "PBK-TUN"' "$NODES_DIR/reality.json" >/dev/null || return 1
     jq -e '.share_link | contains("uuid-new") and contains("sni=tunnel.example") and contains("pbk=PBK-TUN")' \
-        "$NODES_DIR/reality.json" >/dev/null
+        "$NODES_DIR/reality.json" >/dev/null || return 1
+
+    local cfg edit
+    cfg=$(_config_jq -c '.inbounds[0].settings.clients[0].id = "next"') || return 1
+    cp "$NODES_DIR/reality.json" "$d/before" || return 1
+    for edit in \
+        '.inbounds[1].settings.rewriteAddress = "other.example"' \
+        'del(.inbounds[1])' \
+        '.inbounds[1].port = 10444' \
+        '.inbounds += [(.inbounds[1] | .tag = "other")]' \
+        '.inbounds[0].streamSettings.realitySettings.serverNames = []'; do
+        _config_write_merged "$(jq -c "$edit" <<< "$cfg")" || return 1
+        if _sync_all_node_links_from_config; then return 1; fi
+        cmp -s "$d/before" "$NODES_DIR/reality.json" || return 1
+    done
+    _config_write_merged "$(jq -c '.inbounds[1].settings = {address:"tunnel.example"}' <<< "$cfg")" || return 1
+    _sync_all_node_links_from_config || return 1
+    jq -e '.uuid == "next"' "$NODES_DIR/reality.json" >/dev/null || return 1
+    # 自管回环转发不要求 Xray tunnel 入站。
+    jq 'del(.tunnel_tag,.tunnel_port)' "$d/before" > "$NODES_DIR/reality.json" || return 1
+    _config_write_merged "$(jq -c 'del(.inbounds[1])' <<< "$cfg")" || return 1
+    _sync_all_node_links_from_config || return 1
+    jq -e '.uuid == "next" and .tunnel_tag == null' "$NODES_DIR/reality.json" >/dev/null
 )
 check 'Reality tunnel association syncs from config' config_sync_reality_tunnel_probe
 

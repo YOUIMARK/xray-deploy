@@ -2628,7 +2628,7 @@ _node_count() {
 }
 
 # 一次 jq 读取全部节点元数据, 供列表/选择路径使用。
-# 输出字段以 US(\x1f) 分隔, 行尾 END; 调用方必须校验 END, 不匹配时回退逐文件。
+# 输出字段以 US(\x1f) 分隔, 行尾 END；每个文件必须恰好有一个对象。
 # 参数: [hysteria2|reality] — reality 匹配 protocol 含 reality 的所有变体。
 _node_rows() {
     local want="${1:-}" f row batch rc=0
@@ -2642,13 +2642,20 @@ _node_rows() {
         def text:
             (if . == null then "" else tostring end)
             | gsub("\n"; " ") | gsub("\r"; " ") | gsub("\t"; " ") | gsub("\u001f"; " ");
-        select(
+        # 空文件不产生输入，多个对象则会重复命中同一个文件。先检查，再按协议过滤。
+        reduce inputs as $node ({};
+            input_filename as $file
+            | if has($file) or ($node | type) != "object" then error("节点元数据异常")
+              else .[$file] = $node end)
+        | if length != $expected then error("节点元数据缺失") else to_entries[] end
+        | .key as $file | .value
+        | select(
             $want == ""
             or ($want == "reality" and ((.protocol // "") | contains("reality")))
             or ((.protocol // "") == $want)
         )
         | [
-            (input_filename | split("/") | last | split("\\") | last | sub("\\.json$"; "")),
+            ($file | split("/") | last | split("\\") | last | sub("\\.json$"; "")),
             (.id // "" | text),
             (.name // .tag // "" | text),
             (.protocol // "" | text),
@@ -2667,16 +2674,14 @@ _node_rows() {
         ]
         | join("\u001f") + "\u001fEND\n"
     '
-    # 批量 jq 在遇到后续损坏文件前可能已输出部分节点; 必须先缓冲,
-    # 只有整批成功才落盘, 失败时丢弃部分输出再逐文件回退, 避免节点重复。
-    if batch=$(jq -j --arg want "$want" "$filter" "${files[@]}" 2>/dev/null); then
+    if batch=$(jq -nj --arg want "$want" --argjson expected "${#files[@]}" "$filter" "${files[@]}" 2>/dev/null); then
         [ -z "$batch" ] || printf '%s\n' "$batch"
         return 0
     fi
     # 单文件损坏时批量 jq 整批失败; 逐文件回退, 保留一行占位以维持选择序号稳定。
     local i t
     for f in "${files[@]}"; do
-        if row=$(jq -j --arg want "$want" "$filter" "$f" 2>/dev/null); then
+        if row=$(jq -nj --arg want "$want" --argjson expected 1 "$filter" "$f" 2>/dev/null); then
             [ -z "$row" ] || printf '%s\n' "$row"
         else
             t=$(basename "$f" .json)
@@ -2696,8 +2701,9 @@ _node_rows() {
 # 删除确认在锁外，锁内比较 _node_identity；防止删除被并发替换的同tag节点。
 _node_identity() {
     local tag="$1" meta tt cfg
-    meta=$(jq -S -c . "$NODES_DIR/${tag}.json" 2>/dev/null) || return 1
-    tt=$(jq -r '.tunnel_tag // empty' "$NODES_DIR/${tag}.json" 2>/dev/null)
+    meta=$(jq -Sces 'select(length == 1 and (.[0] | type == "object")) | .[0]' \
+        "$NODES_DIR/${tag}.json" 2>/dev/null) || return 1
+    tt=$(jq -r '.tunnel_tag // empty' <<< "$meta") || return 1
     cfg=$(_config_jq -S -c --arg t "$tag" --arg tt "$tt" \
         '[.inbounds[]? | select((.tag // "") == $t or ($tt != "" and (.tag // "") == $tt))]' \
         2>/dev/null) || return 1
@@ -4844,7 +4850,7 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
     local tag="$1"
     local f="$NODES_DIR/${tag}.json"
     local inb n proto oldport newport newname tmpm newmeta newlink="" dpk="" dpqv="" link_ok=1 enc_stale=0
-    local rmode="" ttag="" trc=0 tport="" old_ttag="" priv pq_seed old_dec new_dec
+    local rmode="" ttag="" trc=0 tport=0 priv pq_seed old_dec new_dec
     [ -f "$f" ] || return 1
     inb=$(_config_jq -c --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)]' 2>/dev/null) || {
         _warn "同步失败: config.json 读取失败($tag)"
@@ -4877,6 +4883,25 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
     # Reality 公钥必须跟随 config 中的 privateKey; 无法推导时拒绝同步, 避免生成错误链接。
     case "$proto" in
         vless-tcp-reality-vision|vless-xhttp-reality)
+            rmode=$(_reality_node_mode "$tag") || return 1
+            if [ "$rmode" = "tunnel" ]; then
+                ttag=$(_find_reality_tunnel_tag "$tag") || trc=$?
+                # 自管回环转发没有脚本的 tunnel 关联。已托管的节点不能退回旧 tag。
+                if [ "$trc" = 1 ] && jq -e '(.tunnel_tag // "") == "" and (.tunnel_port // 0) == 0' "$f" >/dev/null; then
+                    _warn "Reality 未关联 Xray tunnel，请确认本地转发目标($tag)"
+                elif [ "$trc" != 0 ] || [ -z "$ttag" ]; then
+                    _warn "同步失败: Reality target 未唯一命中 tunnel，已保留原节点($tag)"
+                    return 1
+                elif ! tport=$(_config_jq -er --arg tg "$ttag" --argjson inb "$inb" '
+                    $inb.streamSettings.realitySettings.serverNames[0] as $sni
+                    | [.inbounds[] | select(.tag == $tg)] | select(length == 1) | .[0]
+                    | select(.protocol == "tunnel" and ($sni | type == "string" and length > 0)
+                        and (.settings.rewriteAddress // .settings.address) == $sni)
+                    | .port' 2>/dev/null) || ! _validate_port "$tport"; then
+                    _warn "同步失败: Reality SNI 与 tunnel 目标不一致或关联无效($tag → $ttag)"
+                    return 1
+                fi
+            fi
             priv=$(_config_jq -r --arg t "$tag" \
                 '.inbounds[] | select(.tag == $t) | .streamSettings.realitySettings.privateKey // ""' 2>/dev/null)
             if [ -n "$priv" ]; then
@@ -4932,6 +4957,7 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
 
     tmpm=$(mktemp "${f}.sync.XXXXXX") || { _warn "同步失败: 临时文件创建失败($tag)"; return 1; }
     if ! jq --argjson inb "$inb" --arg proto "$proto" --argjson p "$newport" --arg n "$newname" \
+        --arg mode "$rmode" --arg tg "$ttag" --argjson tport "$tport" \
         --arg dpk "$dpk" --arg dpqv "$dpqv" '
         ($inb.streamSettings.finalmask.udp // []) as $udp
         | (($udp | map(select((.settings.xd_managed // false) == true)) | first) // ($udp[0] // null)) as $obfs
@@ -4961,7 +4987,10 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
            else del(.short_id, .short_id_empty_allowed) end)
         | (if $dpk == "" then . else .public_key = $dpk end)
         | (if (($proto == "vless-tcp-reality-vision") or ($proto == "vless-xhttp-reality")) then
-              (if $dpqv == "" then del(.mldsa65_verify) else .mldsa65_verify = $dpqv end)
+              .reality_mode = $mode
+              | (if $tg != "" then .tunnel_tag = $tg | .tunnel_port = $tport
+                 else del(.tunnel_tag,.tunnel_port) end)
+              | (if $dpqv == "" then del(.mldsa65_verify) else .mldsa65_verify = $dpqv end)
            else . end)
         | (if (($inb.settings.clients[0].auth // "") == "") then . else .auth = $inb.settings.clients[0].auth end)
         | (if (($inb.settings.method // "") == "") then . else .method = $inb.settings.method end)
@@ -4987,53 +5016,6 @@ _sync_node_from_config_locked() {   # <tag>; 0=已同步 2=config 中无此入�
         _warn "同步失败: 生成元数据失败($tag)"
         return 1
     fi
-
-    case "$proto" in
-        vless-tcp-reality-vision|vless-xhttp-reality)
-            rmode=$(_reality_node_mode "$tag")
-            if [ "$rmode" = "tunnel" ]; then
-                ttag=$(_find_reality_tunnel_tag "$tag"); trc=$?
-                if [ "$trc" != "0" ]; then
-                    old_ttag=$(jq -r '.tunnel_tag // empty' "$f" 2>/dev/null)
-                    if [ -n "$old_ttag" ] && _config_jq -e --arg tg "$old_ttag" \
-                        '[.inbounds[]? | select((.tag // "") == $tg and .protocol == "tunnel")] | length == 1' \
-                        >/dev/null 2>&1; then
-                        ttag=$old_ttag
-                        _warn "Reality target 未唯一命中 tunnel, 保留原 tunnel_tag($tag)"
-                    else
-                        ttag=""
-                        _warn "Reality 未找到 tunnel 关联, 保留原 tunnel 字段($tag)"
-                    fi
-                fi
-            fi
-            if [ "$rmode" = "tunnel" ] && [ -n "$ttag" ]; then
-                tport=$(_config_jq -r --arg tg "$ttag" \
-                    '.inbounds[] | select((.tag // "") == $tg) | .port // 0' 2>/dev/null)
-                _validate_port "$tport" || tport=0
-                if ! jq --arg m "$rmode" --arg ttag "$ttag" --argjson tport "$tport" \
-                    '.reality_mode = $m | .tunnel_tag = $ttag | .tunnel_port = $tport' "$tmpm" > "${tmpm}.2" \
-                    || ! mv -f "${tmpm}.2" "$tmpm"; then
-                    rm -f "$tmpm" "${tmpm}.2"
-                    _warn "同步失败: 生成 Reality 元数据失败($tag)"
-                    return 1
-                fi
-            elif [ "$rmode" = "tunnel" ]; then
-                if ! jq --arg m "$rmode" '.reality_mode = $m' "$tmpm" > "${tmpm}.2" \
-                    || ! mv -f "${tmpm}.2" "$tmpm"; then
-                    rm -f "$tmpm" "${tmpm}.2"
-                    _warn "同步失败: 生成 Reality 元数据失败($tag)"
-                    return 1
-                fi
-            else
-                if ! jq --arg m "$rmode" '.reality_mode = $m | del(.tunnel_tag,.tunnel_port)' "$tmpm" > "${tmpm}.2" \
-                    || ! mv -f "${tmpm}.2" "$tmpm"; then
-                    rm -f "$tmpm" "${tmpm}.2"
-                    _warn "同步失败: 生成 Reality 元数据失败($tag)"
-                    return 1
-                fi
-            fi
-            ;;
-    esac
 
     if [ "$proto" = "hysteria2" ]; then
         newmeta=$(_hy2_gen_newmeta "$tmpm" "$(cat "$tmpm")") || {
@@ -5160,7 +5142,8 @@ _delete_node() {
     local count; count=$(_node_count)
     [ "$count" -eq 0 ] && { _warn "暂无节点"; _press_any_key; return; }
     echo; echo -e "  ${CYAN}【删除节点】${NC}"
-    local tags=() i=1 tag name node_id rest
+    local tags=() i=1 tag name node_id rest listed current list_rc=0
+    listed=$(_node_rows) || list_rc=$?
     while IFS=$'\x1f' read -r tag node_id name rest; do
         [[ "$rest" == *$'\x1fEND' ]] || { _warn "节点元数据行格式异常, 已跳过: ${tag:-?}"; continue; }
         tags+=("$tag")
@@ -5168,36 +5151,28 @@ _delete_node() {
         [ -n "$name" ] || name="$tag"
         printf "  ${GREEN}[%d]${NC} %-21s %s\n" "$i" "${node_id}" "$name"
         i=$((i+1))
-    done < <(_node_rows)
+    done <<< "$listed"
     echo -e "  ${RED}[a]${NC} ${RED}全部删除${NC} | 多选: 逗号分隔(如1,3)"
     echo -e "  ${GREEN}[0]${NC} 返回"
     read -rp "  选择: " choice
     choice="${choice//，/,}"   # 多选编号允许全角/半角逗号混用
     [ "$choice" = "0" ] && return
 
-    # 全部删除(y/N 确认)
-    if [ "$choice" = "a" ] || [ "$choice" = "A" ]; then
-        echo -e "  ${RED}确认删除全部 ${#tags[@]} 个节点? 此操作不可恢复${NC}"
-        read -rp "  继续? [y/N]: " ans
-        case "$ans" in
-            y|Y) ;;
-            *) _info "已取消"; _press_any_key; return ;;
-        esac
-        # 自签证书询问在锁外完成；把人工思考时间留在临界区外。
-        _hy2_ask_purge_self_certs "${tags[@]}"
-        _with_config_lock _delete_node_apply_all_locked
-        _press_any_key; return
-    fi
-
-    # 多选删除:逗号分隔(如1,3,5)
-    if [[ "$choice" == *","* ]]; then
+    # 全删和多选都只提交用户看到并确认的节点，锁内不得扩充删除范围。
+    local del_tags=() del_idents=() apply=_delete_node_apply_multi dt id ans
+    if [[ $choice == [aA] ]]; then
+        if [ "$list_rc" -ne 0 ] || [ "${#tags[@]}" -ne "$count" ]; then
+            _error "节点列表不完整，已取消全部删除"; _press_any_key; return
+        fi
+        del_tags=("${tags[@]}")
+        apply=_delete_node_apply_all_locked
+    elif [[ "$choice" == *","* ]]; then
         IFS=',' read -ra nums <<< "$choice"
-        local del_tags=()
         for n in "${nums[@]}"; do
             n="${n#"${n%%[![:space:]]*}"}"; n="${n%"${n##*[![:space:]]}"}"
             local di
             di=$(_xd_index_from_choice "$n" "${#tags[@]}") || continue
-            local dt="${tags[$di]:-}"
+            dt="${tags[$di]:-}"
             [ -z "$dt" ] && continue
             # 去重
             local dup=0
@@ -5206,23 +5181,28 @@ _delete_node() {
             del_tags+=("$dt")
         done
         [ ${#del_tags[@]} -eq 0 ] && { _warn "无效选择"; _press_any_key; return; }
-
-        echo -e "  ${RED}确认删除以下 ${#del_tags[@]} 个节点?${NC}"
+    fi
+    if [ "${#del_tags[@]}" -gt 0 ]; then
         for dt in "${del_tags[@]}"; do
-            local dn; dn=$(jq -r '.name' "$NODES_DIR/${dt}.json" 2>/dev/null)
-            echo "    - $dn"
+            id=$(_node_identity "$dt") || { _error "无法读取节点身份，已取消删除: $dt"; _press_any_key; return; }
+            del_idents+=("$dt" "$id")
         done
+        if [[ $choice == [aA] ]]; then
+            # 选择期间可能有同名节点被替换，确认前再对比展示时的列表。
+            if ! current=$(_node_rows) || [ "$current" != "$listed" ]; then
+                _error "节点列表已变化，请重新确认删除范围"; _press_any_key; return
+            fi
+            echo -e "  ${RED}确认删除全部 ${#del_tags[@]} 个节点? 此操作不可恢复${NC}"
+        else
+            echo -e "  ${RED}确认删除以下 ${#del_tags[@]} 个节点?${NC}"
+            for dt in "${del_tags[@]}"; do
+                echo "    - $(jq -r '.name' "$NODES_DIR/${dt}.json")"
+            done
+        fi
         read -rp "  继续? [y/N]: " ans
         case "$ans" in y|Y) ;; *) _info "已取消"; _press_any_key; return ;; esac
-
-        # 身份绑定：每个 tag 带上确认时的指纹, 锁内逐一复核。
-        local del_idents=() _dt _idt
-        for _dt in "${del_tags[@]}"; do
-            _idt=$(_node_identity "$_dt") || { _error "无法读取节点身份, 已取消: $_dt"; _press_any_key; return; }
-            del_idents+=("$_dt" "$_idt")
-        done
         _hy2_ask_purge_self_certs "${del_tags[@]}"
-        _with_config_lock _delete_node_apply_multi "${del_idents[@]}"
+        _with_config_lock "$apply" "${del_idents[@]}"
         _press_any_key; return
     fi
 
@@ -5250,21 +5230,22 @@ _delete_node_meta_file() {
     return 0
 }
 
-# 全删入口(持锁): 锁内重新枚举并绑定身份, 之后与多选删除共用同一套过滤/回滚路径。
-# 只删 metadata 里存在的节点; 外来入站不再被一并清空, 与单删/多删口径一致。
+# 全删时按原列表顺序核对文件集合，身份指纹交由多选路径统一复核。
 _delete_node_apply_all_locked() {
-    local f t id del_idents=()
+    local f i=0 confirmed_pairs=("$@")
     for f in "$NODES_DIR"/*.json; do
         [ -f "$f" ] || continue
-        t=$(basename "$f" .json)
-        id=$(_node_identity "$t") || { _error "无法读取节点身份, 已取消: $t"; return 1; }
-        del_idents+=("$t" "$id")
+        if [ "$i" -ge "$#" ] || [ "$f" != "$NODES_DIR/${confirmed_pairs[i]}.json" ]; then
+            _error "节点列表已变化，请重新确认删除范围"
+            return 1
+        fi
+        i=$((i+2))
     done
-    if [ ${#del_idents[@]} -eq 0 ]; then
-        _error "当前没有可删除的节点(metadata 为空), 已取消"
+    if [ "$i" -eq 0 ] || [ "$i" -ne "$#" ]; then
+        _error "节点列表已变化，请重新确认删除范围"
         return 1
     fi
-    _delete_node_apply_multi "${del_idents[@]}"
+    _delete_node_apply_multi "$@"
 }
 
 _delete_node_apply_multi() {

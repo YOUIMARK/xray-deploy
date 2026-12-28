@@ -313,9 +313,15 @@ trap 'rm -rf "${TMP:?}"' EXIT
             _update_listen() { printf 'listen:%s\n' "$1" >> "$TMP/modify-calls"; }
             _reality_domain_menu() { printf 'reality:%s\n' "$1" >> "$TMP/modify-calls"; }
             _hy2_toggle_brutal() { printf 'brutal:%s\n' "$1" >> "$TMP/modify-calls"; }
+            _hy2_view_hop() { printf 'hop:%s\n' "${1-all}" >> "$TMP/modify-calls"; }
             _modify_node <<< "$input"
         ) > "$TMP/output" 2>&1
     }
+    invoke_modify_node h
+    check 'Hy2 总览入口可见' grep -Fq '[h]' "$TMP/output"
+    check 'Hy2 总览不限定节点' test "$(cat "$TMP/modify-calls")" = "hop:all"
+    invoke_modify_node $'2\n6\n0\n'
+    check '单节点跳跃状态仍限定所选节点' test "$(cat "$TMP/modify-calls")" = "hop:b-hy2"
     invoke_modify_node $'1\n1\n0\n'
     check 'modify node routes port edit to selected node' \
         test "$(cat "$TMP/modify-calls")" = "port:a-reality"
