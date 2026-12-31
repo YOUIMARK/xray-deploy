@@ -18,14 +18,23 @@ _xray_arch_asset() {
 }
 
 # ---------------------------------------------------------------------------
-# 从 releases 列表 JSON 里取版本最高的 tag(含 prerelease)
+# 从 releases JSON 或 Atom 里取版本最高的 tag(含 prerelease)
 # 预览通道的语义是"最新版": 最新稳定版可能比最新 prerelease 新
 # (如 stable v26.10.21 / prerelease v26.9.30), 只按 prerelease 过滤会把预览装成降级。
 # 非 vX.Y.Z 的 tag 不参与比较; 没有可用 tag 返回 1。
 # ---------------------------------------------------------------------------
 _xray_newest_tag() {
     local body="${1:-}" tags="" t tag=""
-    tags=$(printf '%s' "$body" | jq -r '.[]? | .tag_name // empty' 2>/dev/null) || return 1
+    if [ "${2:-}" = atom ]; then
+        # 按标签切分，不依赖 Atom 的换行方式。只取官方发布链接。
+        tags=$(awk -v RS='<' -F'"' -v prefix='https://github.com/XTLS/Xray-core/releases/tag/' '
+        /^link[[:space:]][^>]*>/ {
+            for (i = 2; i <= NF; i += 2)
+                if ($(i-1) ~ /[[:space:]]href=$/ && index($i, prefix) == 1) print substr($i, length(prefix)+1)
+        }' <<< "$body") || return 1
+    else
+        tags=$(jq -r '.[]? | .tag_name // empty' <<< "$body" 2>/dev/null) || return 1
+    fi
     while IFS= read -r t; do
         [ -n "$t" ] || continue
         t=$(_xray_canon_tag "$t") || continue
@@ -37,31 +46,40 @@ _xray_newest_tag() {
 }
 
 # ---------------------------------------------------------------------------
-# 通过 GitHub API 取指定通道最新 release 的 tag
-#   stable : releases/latest, 即最新正式版
-#   preview: 全部 release(含 prerelease)里版本号最高的 tag(语义见 _xray_newest_tag)
-# jq 解析 release 对象; curl 失败再用 wget。
+# API 优先，限流或响应无效时改用 GitHub 官方发布页跳转或 Atom。
+# 仅在缺少 curl 时使用 wget，避免对已限流的 API 重复请求。
 # ---------------------------------------------------------------------------
 _xray_fetch_tag() {
-    local channel="$1" body tag
+    local channel="$1" url body tag releases=https://github.com/XTLS/Xray-core/releases
+    local -a get=(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20)
+    command -v curl >/dev/null 2>&1 || get=(wget -q -T 20 -O-)
     case "$channel" in
-        stable)
-            body=$(curl -fsSL --max-time 20 "$XRAY_REPO_API/latest" 2>/dev/null) \
-                || body=$(wget -q -T 20 -O- "$XRAY_REPO_API/latest" 2>/dev/null)
-            [ -z "$body" ] && return 1
-            tag=$(echo "$body" | jq -r '.tag_name // empty' 2>/dev/null)
-            ;;
-        preview)
-            # 列表按发布时间倒序, 10 条足够覆盖最新版本并容忍个别乱序; 页越大整页 JSON 越占内存。
-            body=$(curl -fsSL --max-time 20 "$XRAY_REPO_API?per_page=10" 2>/dev/null) \
-                || body=$(wget -q -T 20 -O- "$XRAY_REPO_API?per_page=10" 2>/dev/null)
-            [ -z "$body" ] && return 1
-            tag=$(_xray_newest_tag "$body") || return 1
-            ;;
+        stable) url="$XRAY_REPO_API/latest" ;;
+        preview) url="$XRAY_REPO_API?per_page=10" ;;
         *) return 1 ;;
     esac
-    [ -n "$tag" ] || return 1
-    echo "$tag"
+    if body=$("${get[@]}" "$url" 2>/dev/null); then
+        if [ "$channel" = stable ]; then
+            tag=$(jq -r '.tag_name // empty' <<< "$body" 2>/dev/null) && _xray_canon_tag "$tag" && return 0
+        else
+            _xray_newest_tag "$body" && return 0
+        fi
+    fi
+
+    _warn "GitHub API 未返回可用版本（可能限流），改用 GitHub 发布页查询 $channel"
+    if [ "$channel" = preview ]; then
+        body=$("${get[@]}" "$releases.atom" 2>/dev/null) || return 1
+        _xray_newest_tag "$body" atom
+    else
+        if [ "${get[0]}" = curl ]; then
+            url=$("${get[@]}" -I -o /dev/null -w '%{url_effective}' "$releases/latest" 2>/dev/null) || return 1
+        else
+            body=$(wget -S -T 20 -O /dev/null "$releases/latest" 2>&1) || return 1
+            url=$(awk 'tolower($1) == "location:" {url=$2} END {print url}' <<< "$body")
+        fi
+        [[ "$url" == "$releases/tag/"* ]] || return 1
+        _xray_canon_tag "${url#"$releases/tag/"}"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1612,7 +1630,7 @@ _install_or_switch_xray() {
         _info "指定版本: ${tag}"
     else
         tag=$(_xray_fetch_tag "$channel") || {
-            _error "无法获取 ${channel} 通道最新版本(网络?)"
+            _error "无法获取 ${channel} 通道最新版本，请检查网络或指定版本安装"
             return 1
         }
         _info "${channel} 通道最新版本: ${tag}"

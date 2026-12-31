@@ -785,6 +785,33 @@ trap cleanup EXIT
         wget() { return 1; }
         [ "$(_xray_fetch_tag preview)" = v26.10.21 ]
     )
+    release_fallback_probe() (
+        local releases=https://github.com/XTLS/Xray-core/releases
+        curl() {
+            case "${!#}" in
+                "$XRAY_REPO_API/latest"|"$XRAY_REPO_API?per_page=10") return 22 ;;
+                "$releases/latest") echo "$releases/tag/v26.11.9" ;;
+                "$releases.atom")
+                    printf '<entry><link rel="alternate" href="%s/tag/%s"/></entry>' "$releases" v26.12.1 "$releases" v26.9.8
+                    echo '<link href="https://github.com/other/repo/releases/tag/v99.1.1"/>'
+                    ;;
+                *) return 1 ;;
+            esac
+        }
+        wget() { touch "$TMP/unexpected-wget"; return 1; }
+        [ "$(_xray_fetch_tag stable)" = v26.11.9 ] || return 1
+        [ "$(_xray_fetch_tag preview)" = v26.12.1 ] || return 1
+        [ ! -e "$TMP/unexpected-wget" ] || return 1
+        curl() {
+            case "${!#}" in
+                "$XRAY_REPO_API/latest") echo '{"tag_name":"v26.11.9"}' ;;
+                *) return 1 ;;
+            esac
+        }
+        [ "$(_xray_fetch_tag stable)" = v26.11.9 ] || return 1
+        curl() { echo 'https://example.org/releases/tag/v99.1.1'; }
+        ! _xray_fetch_tag stable && ! _xray_fetch_tag preview
+    )
     geo_snapshot_cmp_probe() (
         fixture snapshot-geo-cmp
         local journal="$BACKUP_DIR/geo-snapshot.json"
@@ -1006,6 +1033,7 @@ trap cleanup EXIT
     check 'minimum Xray version rejects before staging' min_version_rejection custom v26.10.30
     check 'preview channel picks the highest version across all releases' newest_tag_probe
     check 'preview fetch goes through the newest-release picker' preview_fetch_probe
+    check 'API 限流时稳定版取官方跳转，预览版取 Atom 最高版本，拒绝无效响应' release_fallback_probe
     check 'Geo snapshot rejects content that differs from the source' geo_snapshot_cmp_probe
     check 'service snapshot rejects content that differs from the unit' service_snapshot_cmp_probe
     check 'service autostart toggle applies and verifies enable state' service_autostart_probe
