@@ -319,4 +319,31 @@ echo '{"error":"offline"}' > "$tmp/stats"
 _users_change disable
 [[ ! -e $file && ! -e $tmp/service ]]
 [[ $(jq -Sc . <<< "$orig") == "$(_config_jq -Sc .)" ]]
+(
+    # 账期切换且核心未重启时，上次采样后的增量记入新账期。增量为 0 仍从 0 开始；超额必须停用。
+    test_date=2027-01-01
+    _users_instance() { echo 'gen:1:1'; }
+    _users_api() { cat "$tmp/reset-stats"; }
+    stats_at() {
+        jq -n --argjson up "$1" '{stat:[
+            {name:"user>>>owner@xd.invalid>>>traffic>>>uplink",value:$up},
+            {name:"user>>>owner@xd.invalid>>>traffic>>>downlink",value:0}]}' > "$tmp/reset-stats"
+    }
+    book=$(jq -nc '{
+        version:1,day:1,timezone:"UTC",period:"2026-12",pending:false,instance:"gen:1:1",
+        nodes:{"node.0000000000000001":{original:{id:"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}}},
+        users:{"owner@xd.invalid":{name:"owner",enabled:true,limit:1000,up:100,down:0,
+            last:{up:100,down:0},
+            ids:{"node.0000000000000001":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}}}}')
+    stats_at 100
+    out=$(_users_sample "$book") || exit 1
+    jq -e '.period=="2027-01" and .pending==false and .users["owner@xd.invalid"].up==0 and .users["owner@xd.invalid"].last.up==100' <<<"$out" >/dev/null
+    stats_at 500
+    out=$(_users_sample "$book") || exit 1
+    jq -e '.period=="2027-01" and .pending==false and .users["owner@xd.invalid"].up==400 and .users["owner@xd.invalid"].last.up==500' <<<"$out" >/dev/null
+    book=$(jq '.users["owner@xd.invalid"].up=900 | .users["owner@xd.invalid"].last.up=900' <<<"$book")
+    stats_at 5000
+    out=$(_users_sample "$book") || exit 1
+    jq -e '.period=="2027-01" and .pending==true and .users["owner@xd.invalid"].up==4100 and .users["owner@xd.invalid"].last.up==5000 and (.users["owner@xd.invalid"] | .enabled and (.limit==0 or .up+.down < .limit) | not)' <<<"$out" >/dev/null
+)
 echo 'PASS - 可选用户托管、跨节点计费、热更新复核、月度恢复和回滚'

@@ -89,6 +89,7 @@ _USERS_COUNTERS='
     def bytes($m;$k): .["user>>>"+$m+">>>traffic>>>"+$k+"link"] // 0;'
 
 # 单次读取所有用户，不清零核心计数器。跨进程从零起算，同一进程倒退则拒绝记账。
+# 同一核心跨过账期时，上次采样之后尚未入账的增量记入新账期；计数器没动则新账期从零开始。
 _users_sample() {
     local before stats today zone
     before=$(_users_instance) || return 1
@@ -109,7 +110,7 @@ _users_sample() {
             ($raw|bytes($m;$k)) as $cur |
             (if $same then .last[$k] // 0 else 0 end) as $prev |
             if ($cur|uint|not) or $cur < $prev then error("用户计数器无效、回退或缺失") else
-              .[$k]=(if $reset and $same then 0 elif $reset then $cur else .[$k]+($cur-$prev) end) |
+              .[$k]=((if $reset then 0 else .[$k] end) + ($cur-$prev)) |
               if (.[$k]|uint|not) then error("累计流量超出精确计量范围") else . end |
               .last[$k]=$cur
             end)

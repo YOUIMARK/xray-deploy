@@ -986,6 +986,7 @@ _hy2_restore_locked() {
     local mode="$1" meta tag raw port parsed created rows rc=0
     local -a files=() ports=() ranges=() args=() added=()
     _txn_allow_config_write || return 1
+    _delete_node_recover_locked metadata-only || return 1
     # 先校验整批文件，再动防火墙。空文件、多对象或非规范字段均不能被当作未启用。
     for meta in "$NODES_DIR"/*.json; do
         [ -f "$meta" ] && files+=("$meta")
@@ -1207,7 +1208,7 @@ _hy2_remove_created_hop_rules() {
 
 # 回滚到旧端口规则: 清理本事务实际新增的新端口规则, 再恢复旧端口规则
 # (幂等 add 不会重复), 最后持久化; 三步都尽力执行并聚合结果, 不完整时如实告警。
-# 契约: 恒 return 0; 失败经 _error 上报, 调用方按失败路径返回 1。
+# 契约: 0=三步都成功; 1=回滚不完整(已 _error)。调用方不能把非 0 当成已回到旧端口。
 # 其他恢复旧端口规则的路径见 _hy2_hop_reverse 与 retarget 首段失败分支, 本函数只覆盖 add/persist 失败回滚。
 _hy2_hop_rollback_to_old() {  # <newport> <oldport> <created_new> <ranges...>
     local newport="$1" oldport="$2" created_new="$3"; shift 3
@@ -1217,7 +1218,7 @@ _hy2_hop_rollback_to_old() {  # <newport> <oldport> <created_new> <ranges...>
     _hy2_add_hop_rules "$oldport" "$@" >/dev/null 2>/dev/null || rok=1
     _hy2_persist_iptables 2>/dev/null || rok=1
     [ "$rok" = 1 ] && _error "端口回滚不完整, 请手动检查 iptables"
-    return 0
+    return "$rok"
 }
 
 # 返回 0=回滚成功; 1=回滚过程中仍有失败(runtime 或持久化), 调用方必须显式报告, 不能当作"已恢复原状"
@@ -1235,119 +1236,30 @@ _hy2_hop_reverse() {
     return "$ok"
 }
 
-# 删除节点前的端口跳跃清理事务: remove + 原子持久化; 任一步失败都恢复 runtime 已删规则并返回 1。
-# 调用方必须: teardown 成功才允许删除节点 metadata/config; teardown 失败 -> 取消删除, 节点整体保持原状。
+# 失败时由删除事务统一恢复，保留暂存文件直到 DNAT 恢复成功。
 _hy2_hop_teardown() {
-    local port="$1"; shift
-    if ! _hy2_remove_hop_rules "$port" "$@"; then
-        _warn "端口跳跃规则删除不干净, 恢复已删除的规则..."
-        local rok=0
-        _hy2_add_hop_rules "$port" "$@" >/dev/null 2>/dev/null || rok=1
-        _hy2_persist_iptables || rok=1
-        [ "$rok" = 1 ] && _error "恢复失败, 请手动检查 iptables"
+    _hy2_remove_hop_rules "$@" && _hy2_persist_iptables
+}
+
+# 删除前记录已校验的 DNAT 参数。空输出表示无需清理，失败时跳过该节点。
+_delete_node_hop_args() {
+    local tag="$1" meta="$NODES_DIR/$1.json" proto port cfg_port ranges
+    proto=$(_node_protocol_safe "$tag") || return 1
+    [ "$proto" = hysteria2 ] || return 0
+    port=$(jq -er '.port' "$meta") && _validate_port "$port" || return 1
+    ranges=$(_read_hop_ranges "$meta") || return 1
+    [ -n "$ranges" ] || return 0
+    command -v iptables >/dev/null 2>&1 || { _error "缺少 iptables，无法清理端口跳跃"; return 1; }
+    cfg_port=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .port // empty') || return 1
+    if [ -n "$cfg_port" ] && [ "$cfg_port" != "$port" ]; then
+        _error "节点元数据端口($port)与 config 监听端口($cfg_port)不一致: $tag"
         return 1
     fi
-    # persist 失败必须回滚已删除的 runtime 规则, 否则出现 metadata=enabled 而 runtime=disabled 的分裂
-    if ! _hy2_persist_iptables; then
-        _warn "iptables 持久化失败, 回滚已删除的运行时规则..."
-        _hy2_hop_reverse remove "$port" "$@" || _error "回滚失败, 请手动检查 iptables"
-        return 1
-    fi
-    return 0
+    printf '%s %s' "$port" "$ranges"
 }
 
-# 批量 teardown 逐节点记录可删除与跳过项；失败项保留，提交失败恢复已清理规则。
-_HY2_HOP_TD=()
-_HY2_HOP_SKIP=()
-_hy2_hop_teardown_all() {
-    # 每个事务从空开始, 避免上一次批量删除的 tag 跨事务残留
-    _HY2_HOP_TD=()
-    _HY2_HOP_SKIP=()
-    local tag total=0
-    for tag in "$@"; do
-        total=$((total+1))
-        local proto hop_port ranges
-        # metadata 损坏不能当非HY2；无法定位 hop 时保留节点避免孤儿DNAT。
-        if ! proto=$(_node_protocol_safe "$tag"); then
-            _HY2_HOP_SKIP+=("$tag")
-            continue
-        fi
-        [ "$proto" = "hysteria2" ] || continue
-        # 端口缺失/无效则无法定位规则目标; 保留节点避免孤儿 DNAT。
-        hop_port=$(jq -r '.port // empty' "$NODES_DIR/${tag}.json" 2>/dev/null)
-        case "$hop_port" in
-            ''|*[!0-9]*)
-                _error "节点元数据损坏(端口缺失或无效), 无法确认端口: $tag"
-                _HY2_HOP_SKIP+=("$tag")
-                continue ;;
-        esac
-        # metadata.port 必须与真实监听一致；否则规则目标无法安全定位。
-        local cfg_port
-        cfg_port=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .port // empty' 2>/dev/null)
-        if [ -n "$cfg_port" ] && [ "$cfg_port" != "$hop_port" ]; then
-            _error "节点元数据端口($hop_port)与 config 监听端口($cfg_port)不一致, 无法安全删除: $tag"
-            _HY2_HOP_SKIP+=("$tag")
-            continue
-        fi
-        # hop 范围字段存在但无法解析 → 拒绝删除该项(不当作"无 hop"跳过 teardown)
-        ranges=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || {
-            _HY2_HOP_SKIP+=("$tag")
-            continue
-        }
-        [ -n "$ranges" ] || continue
-        # 存在 hop 规则但 iptables 不可用 → 无法安全删除(fail-closed; 与单删一致)
-        if ! command -v iptables >/dev/null 2>&1; then
-            _error "节点存在端口跳跃规则, 但 iptables 不可用, 无法安全删除: $tag"
-            _HY2_HOP_SKIP+=("$tag")
-            continue
-        fi
-        # shellcheck disable=SC2086
-        if ! _hy2_hop_teardown "$hop_port" $ranges; then
-            _error "端口跳跃规则清理失败, 已跳过该节点(节点未动): $tag"
-            _HY2_HOP_SKIP+=("$tag")
-            continue
-        fi
-        _HY2_HOP_TD+=("$tag")
-    done
-    if [ ${#_HY2_HOP_SKIP[@]} -gt 0 ]; then
-        _warn "以下节点无法安全清理端口跳跃规则, 已从本次删除中排除: ${_HY2_HOP_SKIP[*]}"
-    fi
-    # 无参调用(total=0)视为成功(无事可做, 避免调用方把"没节点"误判成"全部失败");
-    # 有参时"全部被排除"才算失败
-    [ "$total" -eq 0 ] && return 0
-    [ ${#_HY2_HOP_SKIP[@]} -lt "$total" ]
-}
-
-# 从待删列表里剔除 _HY2_HOP_SKIP 中的 tag, 结果写入全局 _HY2_DEL_KEEP。
-# 用法: _hy2_filter_skipped "${del_tags[@]}"; del_tags=("${_HY2_DEL_KEEP[@]}")
-_HY2_DEL_KEEP=()
-_hy2_filter_skipped() {
-    _HY2_DEL_KEEP=()
-    local t skip=$'\n'
-    for t in "${_HY2_HOP_SKIP[@]}"; do skip+="$t"$'\n'; done
-    for t in "$@"; do
-        case "$skip" in *$'\n'"$t"$'\n'*) continue ;; esac
-        _HY2_DEL_KEEP+=("$t")
-    done
-}
-
-# 恢复 teardown 的节点用幂等 add+持久化；任一未恢复返回失败保留现场。
-_hy2_hop_restore_after_teardown() {
-    local tag remain=()
-    for tag in "${_HY2_HOP_TD[@]}"; do
-        local pp rr
-        pp=$(jq -r '.port' "$NODES_DIR/${tag}.json" 2>/dev/null)
-        rr=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || return 1
-        # shellcheck disable=SC2086
-        if ! _hy2_hop_reverse remove "$pp" $rr 2>/dev/null; then
-            _error "恢复端口跳跃规则失败: $tag, 请手动检查 iptables"
-            remain+=("$tag")
-        fi
-    done
-    _HY2_HOP_TD=("${remain[@]}")
-}
-
-# 端口跳跃改目标端口(metadata 不变): remove old + add new + 原子持久化; 失败回滚到旧端口规则
+# 端口跳跃改目标端口(metadata 不变): remove old + add new + 原子持久化; 失败回滚到旧端口规则。
+# 0=已切到新端口; 1=失败且已完整退回旧端口; 2=失败且回滚不完整。
 _hy2_hop_retarget() {
     local oldport="$1" newport="$2"; shift 2
     if ! _hy2_remove_hop_rules "$oldport" "$@"; then
@@ -1357,7 +1269,10 @@ _hy2_hop_retarget() {
         local rok=0
         _hy2_add_hop_rules "$oldport" "$@" >/dev/null 2>/dev/null || rok=1
         _hy2_persist_iptables 2>/dev/null || rok=1
-        [ "$rok" = 1 ] && _error "旧端口规则恢复失败, 请手动检查 iptables"
+        if [ "$rok" = 1 ]; then
+            _error "旧端口规则恢复失败, 请手动检查 iptables"
+            return 2
+        fi
         return 1
     fi
     # created_new 只含本事务实际新增的 newport 规则(add 输出; 幂等跳过的既有规则
@@ -1366,12 +1281,12 @@ _hy2_hop_retarget() {
     created_new=$(_hy2_add_hop_rules "$newport" "$@"); rc=$?
     if [ "$rc" != 0 ]; then
         _error "新端口跳跃规则添加失败, 恢复旧规则..."
-        _hy2_hop_rollback_to_old "$newport" "$oldport" "$created_new" "$@"
+        _hy2_hop_rollback_to_old "$newport" "$oldport" "$created_new" "$@" || return 2
         return 1
     fi
     if ! _hy2_persist_iptables; then
         _warn "iptables 持久化失败, 回滚到旧端口规则..."
-        _hy2_hop_rollback_to_old "$newport" "$oldport" "$created_new" "$@"
+        _hy2_hop_rollback_to_old "$newport" "$oldport" "$created_new" "$@" || return 2
         return 1
     fi
     return 0
@@ -1431,9 +1346,9 @@ _hy2_port_txn() {
 }
 
 _hy2_port_txn_locked() {
-    # $5 为调用方位次占位(newmeta 由事务内部生成); shift 5 与调用方参数个数绑定。
-    local tag="$1" meta="$2" oldport="$3" newport="$4"; shift 5
-    local ranges="$*" orig journal rok current_port current_ranges
+    local tag="$1" meta="$2" oldport="$3" newport="$4" newmeta; shift 4
+    local ranges="$*" orig journal rok=0 current_port current_ranges
+    local rrc=0
     # 本事务临界区标记(local 动态作用域, 事务返回即消失): 自己的 journal 在写 config 时
     # 不算"未收敛现场" —— 见 _txn_allow_config_write 的 port 段。
     # shellcheck disable=SC2034
@@ -1466,56 +1381,53 @@ _hy2_port_txn_locked() {
         _error "端口事务 journal 写入失败, 未做任何修改"
         return 1
     fi
-    # DNAT retarget 失败仍复核回滚；只有完整恢复才删除 journal。
+    # 只有确认旧配置可用时才撤销 metadata 和 DNAT。配置不明时保留新态，
+    # 启动恢复按实际监听端口决定提交还是回滚。
     # shellcheck disable=SC2086
-    if ! _hy2_hop_retarget "$oldport" "$newport" $ranges; then
-        return 1
-    fi
-    # 2. 原子提交 metadata(失败回滚 iptables, config 未动)
-    if ! _atomic_write_json "$meta" "$newmeta"; then
-        _error "端口元数据提交失败, 回滚 iptables 到旧端口..."
-        # shellcheck disable=SC2086
-        if _hy2_hop_retarget "$newport" "$oldport" $ranges; then
-            rm -f "$journal"
+    _hy2_hop_retarget "$oldport" "$newport" $ranges || rrc=$?
+    if [ "$rrc" = 0 ]; then
+        if _atomic_write_json "$meta" "$newmeta"; then
+            _mutate_config --arg t "$tag" --argjson p "$newport" \
+                '(.inbounds[] | select(.tag == $t) | .port) = $p' || rrc=$?
+            if [ "$rrc" = 0 ]; then
+                rm -f "$journal" || return 3
+                return 0
+            fi
+            [ "$rrc" = 1 ] || return 2
+            _atomic_write_json "$meta" "$orig" || { _error "元数据回滚失败"; rok=1; }
         else
-            _error "iptables 回滚失败, 保留 journal 待启动恢复: $journal"
+            _error "端口元数据提交失败, 回滚 iptables 到旧端口..."
         fi
-        return 1
-    fi
-    # 3. 提交 config(_mutate_config 失败会自行恢复旧 config 并重启回旧端口)
-    if ! _mutate_config --arg t "$tag" --argjson p "$newport" \
-         '(.inbounds[] | select(.tag == $t) | .port) = $p'; then
-        _error "端口配置提交失败, 回滚 metadata + iptables 到旧端口..."
-        rok=0
-        _atomic_write_json "$meta" "$orig" || { _error "元数据回滚失败, 请手动检查"; rok=1; }
         # shellcheck disable=SC2086
-        _hy2_hop_retarget "$newport" "$oldport" $ranges || { _error "iptables 回滚失败, 请手动检查"; rok=1; }
-        # 两边都回滚干净才删 journal; 任一失败保留它, 启动期恢复幂等收敛
-        if [ "$rok" = 0 ]; then
-            rm -f "$journal"
-        else
-            _error "保留 journal 待启动恢复: $journal"
-        fi
-        return 1
+        _hy2_hop_retarget "$newport" "$oldport" $ranges || rok=1
+    elif [ "$rrc" != 1 ]; then
+        return 2
     fi
-    rm -f "$journal"
-    return 0
+    [ "$rok" = 0 ] || return 2
+    rm -f "$journal" || return 2
+    return 1
 }
 
-# _modify_port 的 hy2+hop 分支: 内存生成完整新 metadata -> _hy2_port_txn 统一提交;
-# 返回 0=成功, 1=失败(已回滚到旧端口)
+# Hy2 跳跃端口的元数据只在锁内生成。
+# 事务状态：0=成功，1=未开始或已回滚，2=回滚不完整，3=已提交但日志未清理。
 _modify_port_hop() {
     local tag="$1" meta="$2" oldport="$3" newport="$4"; shift 4
-    local ranges="$*" newmeta display
+    local display rc=0
     display=$(_read_hop_ranges_raw "$meta") || return 1
-    newmeta=$(_hy2_gen_newmeta "$meta" "" "$newport") || { _error "生成新元数据失败"; return 1; }
     _info "检测到端口跳跃规则, 正在统一事务更新(config/metadata/iptables)..."
-    # shellcheck disable=SC2086
-    if ! _hy2_port_txn "$tag" "$meta" "$oldport" "$newport" "$newmeta" $ranges; then
-        _warn "端口修改未完成, 已回滚到旧端口(config/metadata/iptables 保持一致)"
-        _warn "请检查 iptables 环境后重试"
-        return 1
-    fi
+    _hy2_port_txn "$tag" "$meta" "$oldport" "$newport" "$@" || rc=$?
+    case "$rc" in
+        0) ;;
+        1)
+            _warn "端口修改未完成，事务未开始或已回滚，请检查上述错误"
+            return 1 ;;
+        3)
+            _warn "端口已修改，但事务日志删除失败，请重启脚本恢复后再操作"
+            return 0 ;;
+        *)
+            _warn "端口修改未完成，回滚不完整，保留事务日志，重启脚本后会尝试恢复"
+            return 1 ;;
+    esac
     _tip "端口跳跃规则已更新: ${display} → ${newport}"
     # 链接派生与 _modify_port 非 hop 路径同源。
     _hy2_sync_derived "$meta" || _warn "分享链接未完成同步(原因见上方告警), 请核对 ${meta}"
@@ -2011,6 +1923,7 @@ _render_template() {
     }
 }
 
+# 返回 2 表示无法确认旧配置或服务已恢复，调用方须保留事务现场。
 # 配置修改入口：闸门→锁→jq→备份→原子替换→verified restart；失败恢复旧配置。
 _mutate_config() {
     # 未收敛 reset journal 阻断常规写入；避免覆盖恢复现场。
@@ -2062,7 +1975,7 @@ _mutate_config_write() {
     # 拆回 confs(逐字段原子写)。有文件写失败时现场可能半新半旧, 直接用本次备份整体恢复。
     if ! _config_write_merged "$content"; then
         _error "配置写入失败, 正在回滚"
-        _restore_config || _error "回滚失败($BACKUP_DIR/confs.lastbak 不存在或恢复出错)"
+        _restore_config || { _error "回滚失败($BACKUP_DIR/confs.lastbak 不存在或恢复出错)"; return 2; }
         return 1
     fi
     # 低内存 VPS: 不预跑 xray -test(会与运行实例同时加载两份二进制+geo 触发 OOM),
@@ -2071,12 +1984,13 @@ _mutate_config_write() {
         _error "xray 启动失败,回滚配置"
         if ! _restore_config; then
             _error "回滚失败($BACKUP_DIR/confs.lastbak 不存在或恢复出错),未尝试重启"
-            return 1
+            return 2
         fi
         if _restart_xray_verified; then
             _warn "已回滚到旧配置并重启"
         else
             _error "回滚后 xray 仍启动失败,请手动检查"
+            return 2
         fi
         return 1
     fi
@@ -2113,7 +2027,7 @@ _commit_node_txn_locked() {
     fi
     # 锁内占用校验( 锁外的"端口空闲/名称唯一"都是 TOCTOU 检查 —— 并发会话可以
     # 在两次检查之间提交同名/同 tag 节点。这里在真正写入前再验一次, 冲突则整个事务拒绝。
-    if [ -e "$NODES_DIR/${tag}.json" ] || \
+    if [ -e "$NODES_DIR/${tag}.json" ] || [ -e "$NODES_DIR/${tag}.json.deleting" ] || \
        _config_jq -e --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)] | length > 0' >/dev/null 2>&1; then
         _error "节点 tag 已被占用(可能刚被其他会话创建), 已取消: ${tag}"
         return 1
@@ -2159,7 +2073,7 @@ _commit_hy2_node_txn_locked() {
     fi
 
     # (1) 锁内占用校验 —— 必须在任何证书操作之前, 冲突直接返回且不碰共享证书路径。
-    if [ -e "$NODES_DIR/${tag}.json" ] || \
+    if [ -e "$NODES_DIR/${tag}.json" ] || [ -e "$NODES_DIR/${tag}.json.deleting" ] || \
        _config_jq -e --arg t "$tag" '[.inbounds[]? | select((.tag // "") == $t)] | length > 0' >/dev/null 2>&1; then
         _error "节点 tag 已被占用(可能刚被其他会话创建), 已取消且未生成证书: ${tag}"
         return 1
@@ -2267,7 +2181,7 @@ _commit_hy2_node_txn_locked() {
 _commit_reality_node_txn_locked() {
     local tag="$1" tunnel="$2" reality="$3" tunnel_tag="$4" domain="$5" meta_json="$6"
     # 锁内占用校验( tag 与 tunnel_tag 都必须仍空闲; name 也必须仍唯一。
-    if [ -e "$NODES_DIR/${tag}.json" ] || \
+    if [ -e "$NODES_DIR/${tag}.json" ] || [ -e "$NODES_DIR/${tag}.json.deleting" ] || \
        _config_jq -e --arg t "$tag" --arg tt "$tunnel_tag" \
           '[.inbounds[]? | select((.tag // "") == $t or (.tag // "") == $tt)] | length > 0' \
           >/dev/null 2>&1; then
@@ -2791,6 +2705,10 @@ _adopt_single_inbound_locked() {
 
 _adopt_single_inbound_write() {
     local tag="$1" suffix="${2:-adopted}"
+    if [ -e "$NODES_DIR/$tag.json.deleting" ]; then
+        _error "节点删除事务尚未恢复，拒绝采纳: $tag"
+        return 1
+    fi
     # 采纳写 metadata(不经 _mutate_config), 同样属于"未收敛核心事务期间不得变更现场"。
     if ! declare -F _txn_allow_config_write >/dev/null 2>&1; then
         _error "缺少配置事务闸门助手; 已拒绝写入(fail-closed)"
@@ -5094,15 +5012,95 @@ _delete_node() {
     _press_any_key
 }
 
-# 删除apply必须已持锁；身份不一致取消，返回0已提交/1失败。
-_delete_node_meta_file() {
-    local tag="$1" meta
+# 删除配置前把 metadata 移出 *.json 枚举。配置失败再移回；
+# 配置已提交后，即使暂存文件删不掉，启动恢复也不会把它当成存活节点。
+_delete_node_meta_park() {
+    local tag="$1" meta aside
     meta="$NODES_DIR/${tag}.json"
-    if ! rm -f "$meta" 2>/dev/null || [ -e "$meta" ] || [ -L "$meta" ]; then
-        _error "节点 metadata 删除失败: $meta"
+    aside="${meta}.deleting"
+    if [ -L "$meta" ] || [ ! -f "$meta" ] || [ -e "$aside" ] || [ -L "$aside" ]; then
+        _error "节点 metadata 暂存失败: $meta"
         return 1
     fi
-    return 0
+    mv -n -- "$meta" "$aside" || { _error "节点 metadata 暂存失败: $meta"; return 1; }
+    if [ -e "$meta" ] || [ -L "$meta" ] || [ ! -f "$aside" ]; then
+        _error "节点 metadata 暂存失败: $meta"
+        return 1
+    fi
+}
+
+_delete_node_meta_unpark() {
+    local meta="$NODES_DIR/$1.json"
+    if [ -L "$meta.deleting" ] || [ ! -f "$meta.deleting" ] || [ -e "$meta" ] || [ -L "$meta" ] \
+        || ! mv -n -- "$meta.deleting" "$meta" || [ -e "$meta.deleting" ]; then
+        _error "节点 metadata 恢复失败: $meta"
+        return 1
+    fi
+}
+
+_delete_node_rollback_one() {
+    local tag="$1" row="$2" args=()
+    if [ -n "$row" ]; then
+        read -ra args <<< "$row"
+        if ! _hy2_hop_reverse remove "${args[@]}"; then
+            _error "恢复端口跳跃失败，保留暂存文件待重试: $tag"
+            return 1
+        fi
+    fi
+    _delete_node_meta_unpark "$tag"
+}
+
+_delete_node_meta_drop() {
+    local tag="$1" aside
+    aside="$NODES_DIR/${tag}.json.deleting"
+    if ! rm -f -- "$aside" 2>/dev/null || [ -e "$aside" ] || [ -L "$aside" ]; then
+        _error "节点 metadata 删除失败: $aside"
+        return 1
+    fi
+}
+
+# 持配置锁。配置仍有原入站时恢复节点；已提交删除时只清理暂存。
+_delete_node_recover_one() {
+    local aside="$1" tag state ranges port
+    tag=${aside##*/}; tag=${tag%.json.deleting}
+    [ -f "$aside" ] && [ ! -L "$aside" ] || return 1
+    [ ! -e "${aside%.deleting}" ] && [ ! -L "${aside%.deleting}" ] || return 1
+    state=$(_config_jq -er --arg t "$tag" --slurpfile m "$aside" '
+        if (.inbounds | type) != "array" or ($m | length) != 1 or $m[0].tag != $t then error("节点状态异常") end
+        | [.inbounds[] | select(.tag == $t)]
+        | if length == 0 then "deleted"
+          elif length == 1 and (.[0].port | tostring) == ($m[0].port | tostring) then
+            if $m[0].protocol == "hysteria2" and ($m[0] | has("hop_ranges")) then
+                if .[0].protocol == "hysteria" then "hop" else error("协议不一致") end
+            else "live" end
+          else error("节点端口或标签冲突") end') || return 1
+    case "$state" in
+        deleted)
+            # 暂存清理失败不影响其余节点恢复，同名创建仍会拒绝。
+            _delete_node_meta_drop "$tag" || _warn "下次启动重试清理: $aside"
+            return 0 ;;
+        hop)
+            # hy2-restore 自己会整批校验并补建规则。
+            if [ "${2:-}" = metadata-only ]; then _delete_node_meta_unpark "$tag"; return; fi
+            port=$(jq -er '.port' "$aside") && _validate_port "$port" || return 1
+            ranges=$(_read_hop_ranges "$aside") || return 1
+            _delete_node_rollback_one "$tag" "$port $ranges"; return ;;
+        live) ;;
+        *) return 1 ;;
+    esac
+    _delete_node_meta_unpark "$tag"
+}
+
+_delete_node_recover_locked() {
+    local aside rc=0
+    for aside in "$NODES_DIR"/*.json.deleting; do
+        [ -e "$aside" ] || [ -L "$aside" ] || continue
+        if ! _delete_node_recover_one "$aside" "${1:-}"; then
+            _error "删除事务恢复失败，请核对 $aside"
+            rc=1
+        fi
+    done
+    return "$rc"
 }
 
 # 全删时按原列表顺序核对文件集合，身份指纹交由多选路径统一复核。
@@ -5161,23 +5159,32 @@ _delete_node_apply_multi() {
         fi
     done
     if [ -e "$STATE_DIR/users.json" ]; then _users_guard_delete "${del_tags[@]}" || return 1; fi
-    # 与全删入口同一判据: teardown 在锁内, 逐项判定。
-    if ! _hy2_hop_teardown_all "${del_tags[@]}"; then
-        _error "所选节点都无法安全清理端口跳跃规则, 已取消删除(节点未动)"
-        return 1
-    fi
-    _hy2_filter_skipped "${del_tags[@]}"
-    del_tags=("${_HY2_DEL_KEEP[@]}")
-    if [ ${#del_tags[@]} -eq 0 ]; then
-        _error "没有可安全删除的节点"
-        return 1
-    fi
-    # 自签证书询问在锁外(_delete_node)完成, 这里只消费回答
-    local del_ttags=() dtt rrc
+    # 在第一条 DNAT 变更之前暂存。回滚只用清理时记录的参数，不依赖文件能否移回。
+    local parked=() hop_rows=() args=() row rc=0 failed=0
     for dt in "${del_tags[@]}"; do
-        dtt=$(jq -r '.tunnel_tag // empty' "$NODES_DIR/${dt}.json" 2>/dev/null)
+        if ! row=$(_delete_node_hop_args "$dt"); then
+            _warn "无法安全清理端口跳跃，跳过节点: $dt"
+            continue
+        fi
+        _delete_node_meta_park "$dt" || { rc=1; break; }
+        if [ -n "$row" ]; then
+            read -ra args <<< "$row"
+            if ! _hy2_hop_teardown "${args[@]}"; then
+                _error "端口跳跃清理失败，跳过节点: $dt"
+                _delete_node_rollback_one "$dt" "$row" || { failed=1; rc=1; break; }
+                continue
+            fi
+        fi
+        parked+=("$dt")
+        hop_rows+=("$row")
+    done
+    [ "${#parked[@]}" -gt 0 ] || return 1
+    # 只清理没有其他引用的 Reality 隧道。
+    local del_ttags=() dtt rrc
+    for dt in "${parked[@]}"; do
+        dtt=$(jq -r 'select(.protocol == "vless-tcp-reality-vision" or .protocol == "vless-xhttp-reality") | .tunnel_tag // empty' "$NODES_DIR/${dt}.json.deleting" 2>/dev/null)
         [ -n "$dtt" ] || continue
-        _reality_tunnel_has_surviving_refs "$dtt" "${del_tags[@]}"; rrc=$?
+        _reality_tunnel_has_surviving_refs "$dtt" "${parked[@]}"; rrc=$?
         if [ "$rrc" = 0 ]; then
             continue
         elif [ "$rrc" = 2 ]; then
@@ -5187,103 +5194,37 @@ _delete_node_apply_multi() {
         del_ttags+=("$dtt")
     done
 
-    if _delete_inbounds_and_routes "${del_tags[@]}" "${del_ttags[@]}"; then
-        _HY2_HOP_TD=()
-        for dt in "${del_tags[@]}"; do
-            _delete_node_meta_file "$dt" || return 1
-        done
-        _success "已删除 ${#del_tags[@]} 个节点"
-        _hy2_purge_self_certs
-        return 0
+    if [ "$rc" = 0 ]; then
+        _delete_inbounds_and_routes "${parked[@]}" "${del_ttags[@]}" || rc=$?
     fi
-    # config 提交失败(已回滚): 恢复已 teardown 的 hop 规则
-    _hy2_hop_restore_after_teardown
-    _error "删除失败, 已回滚"
+    case "$rc" in
+        0)
+            for dt in "${parked[@]}"; do
+                _delete_node_meta_drop "$dt" || failed=1
+            done
+            if [ "$failed" = 1 ]; then
+                _error "配置已删除，部分暂存文件待下次启动清理"
+                return 1
+            fi
+            _success "已删除 ${#parked[@]} 个节点"
+            _hy2_purge_self_certs
+            return 0 ;;
+        1)
+            for _i in "${!parked[@]}"; do
+                _delete_node_rollback_one "${parked[_i]}" "${hop_rows[_i]}" || failed=1
+            done
+            if [ "$failed" = 0 ]; then
+                _error "删除失败，已回滚"
+            else
+                _error "删除失败，回滚不完整，请检查节点元数据和端口跳跃规则"
+            fi ;;
+        *) _error "配置回滚失败，保留暂存文件，重启脚本后按配置恢复" ;;
+    esac
     return 1
 }
 
 _delete_node_apply_single() {
-    local tag="$1" expect="${2:-}" now
-    if [ -e "$STATE_DIR/users.json" ]; then _users_guard_delete "$tag" || return 1; fi
-    # 身份绑定：缺指纹或与当前内容不符一律拒绝 —— 防止误删并发重建的同名节点。
-    if [ -z "$expect" ]; then
-        _error "缺少节点身份指纹, 拒绝删除(请重新选择): $tag"
-        return 1
-    fi
-    now=$(_node_identity "$tag") || { _error "无法重新读取节点身份: $tag"; return 1; }
-    if [ "$now" != "$expect" ]; then
-        _error "节点内容已变化(可能被并发删除/重建/修改), 请重新选择: $tag"
-        return 1
-    fi
-    # 读取 tunnel_tag, 一次性删除 tunnel + reality + 路由(原子操作)
-    # 同口径: type 守卫防止非对象入站/规则元素让 jq 整体报错(手改 config 时删除被拒绝服务)
-    local tunnel_tag preserve_tunnel=0 shared_rc proto
-    tunnel_tag=$(jq -r '.tunnel_tag // empty' "$NODES_DIR/${tag}.json" 2>/dev/null)
-    proto=$(jq -r '.protocol // empty' "$NODES_DIR/${tag}.json" 2>/dev/null)
-    if [ -n "$tunnel_tag" ] && { [ "$proto" = vless-tcp-reality-vision ] || [ "$proto" = vless-xhttp-reality ]; }; then
-        _reality_tunnel_has_surviving_refs "$tunnel_tag" "$tag"; shared_rc=$?
-        case "$shared_rc" in
-            0) preserve_tunnel=1 ;;
-            2) preserve_tunnel=1; _warn "无法确认 Reality tunnel 是否仍被引用, 保留 tunnel 与路由规则: $tunnel_tag" ;;
-        esac
-    fi
-    local -a removed=("$tag")
-    if [ -n "$tunnel_tag" ] && [ "$preserve_tunnel" -eq 0 ]; then
-        removed+=("$tunnel_tag")
-    fi
-    # //hop 校验与 teardown 都在锁内完成; 任一失败即取消删除, 节点保持原状。
-    local hop_port ranges=""
-    if ! proto=$(_node_protocol_safe "$tag"); then
-        return 1
-    fi
-    if [ "$proto" = "hysteria2" ]; then
-        ranges=$(_read_hop_ranges "$NODES_DIR/${tag}.json") || return 1
-        if [ -n "$ranges" ]; then
-            # 存在 hop 规则但 iptables 不可用 → 无法安全删除(否则删 config/metadata
-            # 留孤儿 DNAT, 且 metadata 已删后无法追溯 dport 归属)
-            if ! command -v iptables >/dev/null 2>&1; then
-                _error "节点存在端口跳跃规则, 但 iptables 不可用, 无法安全删除: $tag"
-                return 1
-            fi
-            if ! hop_port=$(jq -r '.port // empty' "$NODES_DIR/${tag}.json" 2>/dev/null); then
-                _error "节点元数据损坏, 无法确认端口: $tag"
-                return 1
-            fi
-            [[ "$hop_port" =~ ^[0-9]+$ ]] || {
-                _error "节点元数据损坏(端口无效): $tag"
-                return 1
-            }
-            # 删hop前校验metadata端口等于真实监听；否则保留节点及规则。
-            local cfg_port
-            cfg_port=$(_config_jq -r --arg t "$tag" '.inbounds[] | select(.tag == $t) | .port // empty' 2>/dev/null)
-            if [ -n "$cfg_port" ] && [ "$cfg_port" != "$hop_port" ]; then
-                _error "节点元数据端口($hop_port)与 config 监听端口($cfg_port)不一致, 无法安全删除: $tag"
-                return 1
-            fi
-            _info "清理端口跳跃规则..."
-            # shellcheck disable=SC2086
-            if ! _hy2_hop_teardown "$hop_port" $ranges; then
-                _error "端口跳跃规则清理失败, 已取消删除(节点未动)"
-                return 1
-            fi
-        fi
-    fi
-    # 自签证书询问在锁外(_delete_node)完成, 这里只消费回答
-    if _delete_inbounds_and_routes "${removed[@]}"; then
-        _HY2_HOP_TD=()
-        _delete_node_meta_file "$tag" || return 1
-        _success "节点已删除"
-        _hy2_purge_self_certs
-        return 0
-    fi
-    # config失败恢复hop并持久化；未恢复项保留日志供重试。
-    if [ -n "$ranges" ]; then
-        # shellcheck disable=SC2086
-        _hy2_hop_reverse remove "$hop_port" $ranges 2>/dev/null || \
-            _error "恢复端口跳跃规则失败, 请手动检查 iptables"
-    fi
-    _error "删除失败, 已回滚"
-    return 1
+    _delete_node_apply_multi "$1" "${2:-}"
 }
 
 # Reality改端口全程同锁：journal→metadata重命名→config；失败恢复tag和内容。
@@ -5660,6 +5601,7 @@ _port_txn_recover() {
 }
 
 _port_txn_recover_locked() {
+    _delete_node_recover_locked || return 1
     [ -d "$NODES_DIR" ] || return 0
     local j kind tag newtag oldport newport old_path new_path ranges
     local committed cur_path p cur_canon old_canon new_canon tgt_path tgt_obj
@@ -5805,22 +5747,30 @@ _port_txn_recover_locked() {
             fi
         fi
 
-        # (d) hy2hop 回滚分支: DNAT 已被改到新端口, 必须一并 retarget 回旧端口
-        if [ "$kind" = "hy2hop" ] && [ "$committed" = 0 ] && [ -n "$ranges" ]; then
+        # 机器重启可能已清空 DNAT。已提交时幂等补建，未提交时撤销新端口。
+        if [ "$kind" = hy2hop ]; then
+            local hop_rc=0
             if ! _hy2_hop_available; then
-                _warn "端口跳跃规则需 iptables 修复, 保留 journal 待下次启动: $j"
-                failed=1
-                continue
+                hop_rc=1
+            elif [ "$committed" = 1 ]; then
+                # shellcheck disable=SC2086
+                _hy2_hop_reverse remove "$newport" $ranges || hop_rc=1
+            else
+                # shellcheck disable=SC2086
+                _hy2_hop_retarget "$newport" "$oldport" $ranges || hop_rc=1
             fi
-            # shellcheck disable=SC2086
-            if ! _hy2_hop_retarget "$newport" "$oldport" $ranges; then
-                _warn "端口跳跃规则回滚失败, 保留 journal: $j"
+            if [ "$hop_rc" != 0 ]; then
+                _warn "端口跳跃规则恢复失败，保留 journal: $j"
                 failed=1
                 continue
             fi
         fi
 
-        rm -f "$j"
+        if ! rm -f "$j"; then
+            _warn "无法清除端口事务日志: $j"
+            failed=1
+            continue
+        fi
         if [ "$committed" = 1 ]; then
             _info "已补完上次中断的端口修改: ${tgt_path##*/} (端口 ${newport})"
         else

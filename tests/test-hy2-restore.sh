@@ -80,6 +80,14 @@ for v in 4 6; do
 done
 if _hy2_check_hop_rules 443 2053 2>/dev/null; then fail "未识别规则丢失"; fi
 _hy2_show_hop demo 443 2053 2>&1 | grep -q 'xd hy2-restore' || fail "状态页未提示修复"
+mv "$NODES_DIR/demo.json" "$NODES_DIR/demo.json.deleting"
+echo '{"tag":"gone","port":8443}' > "$NODES_DIR/gone.json.deleting"
+echo '{}' > "$NODES_DIR/bad.json"
+echo '{}' >> "$NODES_DIR/bad.json"
+if _hy2_restore_locked --boot 2>/dev/null; then fail "跳过整批校验"; fi
+[ "$(cat "$fixture/v4")" = "$other" ] || fail "校验前恢复了暂存节点规则"
+[ -f "$NODES_DIR/demo.json" ] && [ ! -e "$NODES_DIR/gone.json.deleting" ] || fail "删除中断恢复"
+rm "$NODES_DIR/bad.json"
 _hy2_restore_locked --boot || fail "重启后补建"
 _hy2_restore_locked --boot || fail "重复恢复"
 for v in 4 6; do

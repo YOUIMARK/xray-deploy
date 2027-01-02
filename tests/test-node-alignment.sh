@@ -47,8 +47,6 @@ multi_delete_routing() (
     _txn_allow_config_write() { _with_core_lock _core_txn_pending_probe; }
     _config_write_merged '{"version":{"min":"26.4.25","max":""},"inbounds":[{"tag":"tun-a"},{"tag":"tun-b"},{"tag":"node-1"}],"routing":{"rules":[{"inboundTag":["tun-a"],"outboundTag":"direct"},{"inboundTag":["tun-a","other"],"outboundTag":"block"},{"inboundTag":"tun-a","outboundTag":"scalar"},{"inboundTag":"tun-a,tun-b","outboundTag":"scalar-list"},{"inboundTag":"node-1","outboundTag":"node-rule"},{"inboundTag":"tun-ab","outboundTag":"prefix-keep"},{"inboundTag":["tun-ab"],"outboundTag":"prefix-keep2"},{"inboundTag":["keep"],"outboundTag":"direct"},{"inboundTag":null,"outboundTag":"block"}]}}' || exit 1
     printf '{"tag":"node-1","name":"n","protocol":"vless-tcp-reality-vision","tunnel_tag":"tun-a"}' > "$NODES_DIR/node-1.json"
-    _hy2_hop_teardown_all() { return 0; }
-    _hy2_filter_skipped() { _HY2_DEL_KEEP=("$@"); }
     _reality_tunnel_has_surviving_refs() { return 1; }
     local id; id=$(_node_identity node-1) || exit 1
     _delete_node_apply_multi node-1 "$id" >/dev/null 2>&1 || exit 1
@@ -74,8 +72,7 @@ delete_all_probe() (
     _txn_allow_config_write() { :; }
     _backup_config() { :; }
     _restart_xray_verified() { echo restart >> "$d/restarts"; }
-    _hy2_hop_teardown_all() { echo teardown >> "$d/actions"; }
-    _hy2_filter_skipped() { _HY2_DEL_KEEP=("$@"); }
+    _delete_node_hop_args() { echo teardown >> "$d/actions"; }
     _hy2_purge_self_certs() { :; }
     _hy2_ask_purge_self_certs() {
         case "$change" in
@@ -136,7 +133,6 @@ single_delete_node_routing() (
     _txn_allow_config_write() { _with_core_lock _core_txn_pending_probe; }
     _config_write_merged '{"inbounds":[{"tag":"xd-reality-xhttp-443"}],"routing":{"rules":[{"inboundTag":["xd-reality-xhttp-443"],"outboundTag":"USA-Verizon1"},{"inboundTag":["keep"],"outboundTag":"direct"}]}}' || exit 1
     printf '{"tag":"xd-reality-xhttp-443","name":"Reality-XHTTP-443","protocol":"vless-xhttp-reality"}' > "$NODES_DIR/xd-reality-xhttp-443.json"
-    _hy2_hop_teardown_all() { return 0; }
     _node_protocol_safe() { printf 'vless-xhttp-reality'; }
     _hy2_purge_self_certs() { :; }
     local id; id=$(_node_identity xd-reality-xhttp-443) || exit 1
@@ -156,7 +152,6 @@ tunnel_delete_probe() (
     echo '{"inbounds":[{"tag":"a"},{"tag":"tun"},{"tag":"keep"}],"routing":{"rules":[{"inboundTag":["a"]},{"inboundTag":"tun,other"},{"inboundTag":["keep"]}]}}' > "$CONFIG_DIR/in.json"
     echo '{"tag":"a","protocol":"vless-xhttp-reality","tunnel_tag":"tun"}' > "$NODES_DIR/a.json"
     _reality_tunnel_has_surviving_refs() { return "$refs"; }
-    _hy2_hop_teardown_all() { :; }
     _hy2_purge_self_certs() { :; }
     _mutate_config() { _config_jq "$@" > "$d/result"; }
     id=$(_node_identity a) || return 1
@@ -833,13 +828,114 @@ hop_retarget_probe() {
     rc=0; : > "$log"; : > "$TMP/errors"
     SCEN_PERSIST_FAIL=1
     _hy2_hop_retarget 10000 10001 20000:20100 || rc=$?
-    [ "$rc" -eq 1 ] || return 1
+    [ "$rc" -eq 2 ] || return 1
     [[ "$(cat "$log")" == *"CLEAN 10001 created-a created-b"* ]] || return 1
     [[ "$(cat "$TMP/errors")" == *"端口回滚不完整"* ]] || return 1
     SCEN_PERSIST_FAIL=0
+    rc=0; : > "$log"; : > "$TMP/errors"
+    SCEN_REMOVE_FAIL=1
+    _hy2_hop_retarget 10000 10001 20000:20100 || rc=$?
+    [ "$rc" -eq 1 ] || return 1
+    [[ "$(cat "$log")" == *"ADD 10000 20000:20100"* ]] || return 1
+    [[ "$(cat "$TMP/errors")" != *"旧端口规则恢复失败"* ]] || return 1
+    rc=0; : > "$log"; : > "$TMP/errors"
+    SCEN_PERSIST_FAIL=1
+    _hy2_hop_retarget 10000 10001 20000:20100 || rc=$?
+    [ "$rc" -eq 2 ] || return 1
+    [[ "$(cat "$TMP/errors")" == *"旧端口规则恢复失败"* ]] || return 1
+    SCEN_REMOVE_FAIL=0
+    SCEN_PERSIST_FAIL=0
     return 0
 }
-check 'hop retarget rollback: normal, add failure, persist failure' hop_retarget_probe
+check 'hop retarget rollback: clean failure returns 1, incomplete returns 2' hop_retarget_probe
+
+hop_port_journal_probe() (
+    local d="$TMP/hop-port-journal" meta ranges rc=0
+    mkdir -p "$d/nodes" || return 1
+    NODES_DIR="$d/nodes"
+    meta="$NODES_DIR/hy2.json"
+    jq -n '{tag:"hy2",protocol:"hysteria2",port:10000,name:"n",hop_ranges:"20000:20100",auth:"pw"}' > "$meta" || return 1
+    _txn_allow_config_write() { return 0; }
+    _config_jq() { return 0; }
+    _hy2_gen_newmeta() { jq -c --argjson p "$3" '.port=$p' "$1"; }
+    ranges=$(_read_hop_ranges "$meta") || return 1
+    _hy2_hop_retarget() { return 1; }
+    _hy2_port_txn_locked hy2 "$meta" 10000 10001 $ranges >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || return 1
+    [ ! -e "${meta}.porttxn" ] || return 1
+    _hy2_hop_retarget() { return 2; }
+    rc=0
+    _hy2_port_txn_locked hy2 "$meta" 10000 10001 $ranges >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && [ -f "${meta}.porttxn" ]
+)
+check 'hop port journal is removed only after a clean rollback' hop_port_journal_probe
+
+# 走真实配置写入和端口恢复，只替换服务、防火墙及指定故障点。
+hop_config_failure_probe() (
+    local mode="$1" d="$TMP/hop-config-$1" meta rc=0 target=444
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" BACKUP_DIR="$d/backup" STATE_DIR="$d/state"
+    mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$BACKUP_DIR" "$STATE_DIR"
+    meta="$NODES_DIR/h.json"
+    echo '{"tag":"h","port":443,"protocol":"hysteria2","hop_ranges":"20000-20100"}' > "$meta"
+    echo '{"inbounds":[{"tag":"h","port":443,"protocol":"hysteria"}]}' > "$CONFIG_DIR/in.json"
+    eval "$actual_config_jq"
+    _with_config_lock() { "$@"; }
+    _with_core_lock() { "$@"; }
+    _txn_allow_config_write() { :; }
+    _hy2_gen_newmeta() { jq --argjson p "$3" '.port=$p' "$1"; }
+    _hy2_hop_available() { :; }
+    _hy2_hop_retarget() { echo "$2" > "$d/dnat"; }
+    _hy2_hop_reverse() { [ "$mode" != offline ] && [ "$*" = "remove 444 20000:20100" ] && echo "$2" > "$d/dnat"; }
+    _backup_config() { _config_merged > "$d/before"; }
+    _restart_xray_verified() { [ "$mode" = unlink ]; }
+    _restore_config() { [ "$mode" = restart ] && _config_write_merged "$(cat "$d/before")"; }
+    rm() {
+        if [ "$mode" = unlink ] && [ "${!#}" = "$meta.porttxn" ]; then return 1; fi
+        command rm "$@"
+    }
+    _hy2_port_txn h "$meta" 443 444 20000:20100 || rc=$?
+    [ -f "$meta.porttxn" ] && [ "$(cat "$d/dnat")" = 444 ] && jq -e '.port==444' "$meta" >/dev/null || return 1
+    if [ "$mode" = unlink ]; then
+        [ "$rc" = 3 ] || return 1
+        _port_txn_recover && return 1
+        mode=retry
+    else
+        [ "$rc" = 2 ] || return 1
+        if [ "$mode" = restart ]; then target=443; fi
+    fi
+    _config_jq -e --argjson p "$target" '.inbounds[0].port==$p' >/dev/null || return 1
+    : > "$d/dnat"
+    if [ "$target" = 444 ]; then
+        mode=offline
+        _port_txn_recover && return 1
+        [ -f "$meta.porttxn" ] || return 1
+        mode=retry
+    fi
+    _port_txn_recover || return 1
+    [ ! -e "$meta.porttxn" ] && [ "$(cat "$d/dnat")" = "$target" ] &&
+        jq -e --argjson p "$target" '.port==$p' "$meta" >/dev/null
+)
+for failure in restore restart unlink; do
+    check "Hy2 端口事务保留日志并按配置恢复: $failure" hop_config_failure_probe "$failure"
+done
+
+modify_port_hop_warning_probe() (
+    local d="$TMP/hop-warn"
+    mkdir -p "$d"
+    _read_hop_ranges_raw() { printf '20000:20100\n'; }
+    _hy2_gen_newmeta() { printf '%s\n' '{}'; }
+    _warn() { printf '%s\n' "$*" >> "$d/warn"; }
+    : > "$d/warn"
+    _hy2_port_txn() { return 2; }
+    _modify_port_hop t "$d/m" 10000 10001 20000:20100 >/dev/null 2>&1 && return 1
+    grep -q '保持一致' "$d/warn" && return 1
+    grep -q '回滚不完整' "$d/warn" || return 1
+    : > "$d/warn"
+    _hy2_port_txn() { return 1; }
+    _modify_port_hop t "$d/m" 10000 10001 20000:20100 >/dev/null 2>&1 && return 1
+    grep -q '未开始或已回滚' "$d/warn"
+)
+check 'hop port warning claims consistency only after a clean rollback' modify_port_hop_warning_probe
 
 name_guard_probe() {
     local saved ok=0 rc=0
@@ -1375,15 +1471,108 @@ metadata_unlink_failure_probe() (
     _node_protocol_safe() { printf 'vless'; }
     _mutate_config() { return 0; }
     _hy2_purge_self_certs() { :; }
-    _HY2_HOP_TD=()
     rm() {
         case "$*" in *"/$tag.json"*) return 1 ;; esac
         command rm "$@"
     }
     _delete_node_apply_single "$tag" identity >/dev/null 2>&1 && return 1
-    [ -f "$NODES_DIR/$tag.json" ]
+    [ ! -e "$NODES_DIR/$tag.json" ] || return 1
+    [ -f "$NODES_DIR/$tag.json.deleting" ]
 )
-check 'metadata unlink failure prevents delete success' metadata_unlink_failure_probe
+check 'metadata unlink failure leaves no live json for hop restore' metadata_unlink_failure_probe
+
+hop_delete_metadata_park_probe() (
+    local d="$TMP/hop-meta-park" tag=xd-hy2-443
+    CONFIG_DIR="$d/confs" NODES_DIR="$d/nodes" STATE_DIR="$d/state" BACKUP_DIR="$d/backup"
+    mkdir -p "$CONFIG_DIR" "$NODES_DIR" "$STATE_DIR" "$BACKUP_DIR" "$d/bin" || return 1
+    printf '#!/bin/sh\nexit 0\n' > "$d/bin/iptables"
+    chmod +x "$d/bin/iptables"
+    PATH="$d/bin:$PATH"
+    printf '%s\n' '{"tag":"xd-hy2-443","name":"hy2","protocol":"hysteria2","port":443,"hop_ranges":"20000:20100"}' > "$NODES_DIR/$tag.json"
+    _node_identity() { printf 'identity'; }
+    _hy2_hop_teardown() { printf 'teardown %s\n' "$*" >> "$d/log"; return 0; }
+    _hy2_hop_reverse() { printf 'reverse %s\n' "$*" >> "$d/log"; return 0; }
+    _hy2_purge_self_certs() { :; }
+    _config_jq() { printf '443'; }
+    : > "$d/log"
+    _mutate_config() { return 1; }
+    _delete_node_apply_single "$tag" identity >/dev/null 2>&1 && return 1
+    [ -f "$NODES_DIR/$tag.json" ] || return 1
+    [ ! -e "$NODES_DIR/$tag.json.deleting" ] || return 1
+    grep -q 'reverse remove 443' "$d/log" || return 1
+    : > "$d/log"
+    rm() {
+        case "$*" in *".json.deleting"*) return 1 ;; esac
+        command rm "$@"
+    }
+    _mutate_config() { printf 'deleted\n' >> "$d/log"; return 0; }
+    _delete_node_apply_single "$tag" identity >/dev/null 2>&1 && return 1
+    [ ! -e "$NODES_DIR/$tag.json" ] || return 1
+    [ -f "$NODES_DIR/$tag.json.deleting" ] || return 1
+    grep -q 'deleted' "$d/log" || return 1
+    grep -q 'reverse' "$d/log" && return 1
+    return 0
+)
+check 'hop delete restores DNAT only when metadata returns' hop_delete_metadata_park_probe
+
+delete_recovery_probe() (
+    local mode="$1" d="$TMP/delete-recovery-$1" rc=0
+    NODES_DIR="$d/nodes" CONFIG_DIR="$d/confs" STATE_DIR="$d/state"
+    mkdir -p "$NODES_DIR" "$CONFIG_DIR" "$STATE_DIR"
+    echo '{"tag":"a","port":443,"protocol":"hysteria2","hop_ranges":"20000-20100"}' > "$NODES_DIR/a.json"
+    echo '{"tag":"b","port":444,"protocol":"hysteria2","hop_ranges":"21000-21100"}' > "$NODES_DIR/b.json"
+    echo '{"inbounds":[{"tag":"a","protocol":"hysteria","port":443},{"tag":"b","protocol":"hysteria","port":444}]}' > "$CONFIG_DIR/in.json"
+    eval "$actual_config_jq"
+    _with_config_lock() { "$@"; }
+    _node_identity() { echo id; }
+    iptables() { return 1; }
+    _hy2_hop_teardown() {
+        if [ "$mode" = early ]; then exit 77; fi
+        return 0
+    }
+    _hy2_hop_reverse() { echo "$*" >> "$d/log"; [ "$mode" != reverse ] || [ "$2" != 443 ]; }
+    _error() { echo "$*" >> "$d/errors"; }
+    mv() {
+        if [ "$mode" = unpark ] && [ "${!#}" = "$NODES_DIR/a.json" ]; then return 1; fi
+        command mv "$@"
+    }
+    _mutate_config() {
+        case "$mode" in
+            abort) exit 77 ;;
+            committed) echo '{"inbounds":[]}' > "$CONFIG_DIR/in.json"; exit 77 ;;
+            *) return 1 ;;
+        esac
+    }
+    ( _delete_node_apply_multi a id b id ) || rc=$?
+    case "$mode" in
+        early)
+            [ "$rc" = 77 ] && [ -f "$NODES_DIR/a.json.deleting" ] && [ -f "$NODES_DIR/b.json" ] || return 1 ;;
+        abort|committed)
+            [ "$rc" = 77 ] && [ -f "$NODES_DIR/a.json.deleting" ] && [ -f "$NODES_DIR/b.json.deleting" ] || return 1 ;;
+        *)
+            [ "$rc" = 1 ] && [ -f "$NODES_DIR/b.json" ] || return 1
+            grep -q '回滚不完整' "$d/errors" || return 1
+            grep -q '已回滚' "$d/errors" && return 1
+            [ "$(cat "$d/log")" = $'remove 443 20000:20100\nremove 444 21000:21100' ] || return 1 ;;
+    esac
+    if [ "$mode" = reverse ]; then
+        [ -f "$NODES_DIR/a.json.deleting" ] || return 1
+        _adopt_single_inbound_write a && return 1
+        grep -q '拒绝采纳' "$d/errors" || return 1
+        : > "$d/log"
+    fi
+    mode=retry
+    _port_txn_recover && _port_txn_recover || return 1
+    [ ! -e "$NODES_DIR/a.json.deleting" ] && [ ! -e "$NODES_DIR/b.json.deleting" ] || return 1
+    case "$1" in
+        early|reverse) [ -f "$NODES_DIR/a.json" ] && [ "$(cat "$d/log")" = "remove 443 20000:20100" ] ;;
+        committed) [ ! -e "$d/log" ] && [ ! -e "$NODES_DIR/a.json" ] && [ ! -e "$NODES_DIR/b.json" ] ;;
+        *) [ -f "$NODES_DIR/a.json" ] && [ -f "$NODES_DIR/b.json" ] && grep -q 'remove 444 21000:21100' "$d/log" ;;
+    esac
+)
+for failure in early abort committed unpark reverse; do
+    check "节点删除中断与逐项回滚: $failure" delete_recovery_probe "$failure"
+done
 
 node_id_taken_probe() (
     local d="$TMP/node-id-taken"
